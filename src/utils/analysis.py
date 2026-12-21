@@ -81,6 +81,13 @@ class FlexibleRasterizer:
 
     Example — original dengue pattern (geometry from external shapefile)
     ---------------------------------------------------------------------
+    DEPRECATED for OpenDengue: do not use this pattern. Its key is a lower-case
+    "country_admin2name". OpenDengue names have no accents and GAUL 2024 names do, so
+    those districts silently fail to join (about 46% of Brazilian cases, 2016-2022,
+    including São Paulo). The key also has no Admin1, so districts with the same name
+    in different states are summed together. Use ZoneCodeRasterizer, which joins on
+    FAO_GAUL_code.
+
     config = RasterizerConfig(
         output_file="dengue_cases.nc",
         region_col="region_id",
@@ -324,7 +331,134 @@ class FlexibleRasterizer:
             del yearly_ds
 
         return results
-    
+
+
+def sample_zone_codes(zone_raster: str, lats: np.ndarray, lons: np.ndarray,
+                      resolution_degree: float = 0.041666666666666664) -> np.ndarray:
+    """Integer zone code of `zone_raster` at each cell centre of the case-cube grid, -1 for nodata.
+
+    The case cube stores pixel top-left corners as coordinates, so centres are
+    lat - res/2 and lon + res/2.
+    """
+    import rasterio
+
+    centre_lat = np.asarray(lats) - resolution_degree / 2
+    centre_lon = np.asarray(lons) + resolution_degree / 2
+    with rasterio.open(zone_raster) as src:
+        t = src.transform
+        rows = np.floor((centre_lat - t.f) / t.e).astype(np.int64)
+        cols = np.floor((centre_lon - t.c) / t.a).astype(np.int64)
+        if rows.min() < 0 or cols.min() < 0 or rows.max() >= src.height or cols.max() >= src.width:
+            raise ValueError("Output grid extends beyond the zone raster.")
+        window = rasterio.windows.Window(cols.min(), rows.min(),
+                                         cols.max() - cols.min() + 1, rows.max() - rows.min() + 1)
+        block = src.read(1, window=window)
+    codes = block[(rows - rows.min())[:, None], (cols - cols.min())[None, :]]
+    # Nodata is NaN or a large negative float (e.g. -3.4e38); both become -1 before the cast.
+    valid = np.isfinite(codes) & (codes >= 0) & (codes < np.iinfo(np.int32).max)
+    return np.where(valid, codes, -1).astype(np.int64)
+
+
+@dataclass
+class ZoneCodeRasterizerConfig:
+    """Configuration for ZoneCodeRasterizer.
+
+    Args:
+        zone_raster: GeoTIFF of integer region codes in the same numbering as `code_col`
+            (for OpenDengue, data/riskmaps/admin_rasters/Admin2_5k_raster.tif, which carries
+            FAO_GAUL_code).
+        lats, lons: output grid coordinates. For compatibility with the existing case cube these
+            are pixel top-left corners (as written by FlexibleRasterizer), so pixel centres are
+            lat - res/2 and lon + res/2.
+        output_dir: directory for one NetCDF per year.
+        file_pattern: output file name, formatted with `year`.
+        code_col, time_col, value_col: columns of the input table.
+        resolution_degree: grid spacing in degrees.
+    """
+    zone_raster: str
+    lats: np.ndarray
+    lons: np.ndarray
+    output_dir: str
+    file_pattern: str = "dengue_admin2_cases_Brazil_Peru_Colombia_Argentina_{year}.nc"
+    code_col: str = "FAO_GAUL_code"
+    time_col: str = "start_dt"
+    value_col: str = "dengue_total"
+    unit_cols: tuple[str, ...] = ("adm_1_name", "adm_2_name")
+    resolution_degree: float = 0.041666666666666664
+
+
+class ZoneCodeRasterizer:
+    """Paints per-region weekly totals onto a grid by joining on a numeric region code.
+
+    Unlike FlexibleRasterizer's name key, the join is exact: every pixel takes the code of the
+    zone raster at its centre, and a region's value is written to every pixel with that code.
+    Several source districts can share one code (municipalities created after GAUL 2015 sit
+    inside their parent unit): their weekly counts are summed. Exact duplicates of the same
+    district and week (same `unit_cols`) are averaged first. Pixels whose code has no
+    record in the table get FAO_GAUL_code -1 and NaN cases, as in the previous cube.
+
+    Week labels follow the previous cube: a week starting on Sunday d is labelled with the
+    Monday that starts the pandas W-SUN period containing d, i.e. d - 6 days.
+    """
+
+    def __init__(self, df: pd.DataFrame, config: ZoneCodeRasterizerConfig):
+        self.config = config
+        cfg = config
+        units = [c for c in cfg.unit_cols if c in df.columns]
+        frame = df[[cfg.code_col, cfg.time_col, cfg.value_col, *units]].dropna(subset=[cfg.code_col]).copy()
+        frame[cfg.code_col] = frame[cfg.code_col].astype(np.int64)
+        start = pd.to_datetime(frame[cfg.time_col])
+        frame["week"] = start.dt.to_period("W").dt.to_timestamp()
+        per_unit = frame.groupby([cfg.code_col, "week", *units], dropna=False)[cfg.value_col].mean()
+        self.table = per_unit.groupby(level=[0, 1]).sum(min_count=1).reset_index()
+        self.code_grid = self._code_grid()
+
+    def _code_grid(self) -> np.ndarray:
+        """Zone code at each output pixel centre, -1 where the code has no record."""
+        cfg = self.config
+        codes = sample_zone_codes(cfg.zone_raster, cfg.lats, cfg.lons, cfg.resolution_degree)
+        known = np.isin(codes, self.table[cfg.code_col].unique())
+        return np.where(known, codes, -1)
+
+    def unmatched_codes(self) -> pd.DataFrame:
+        """Codes with records that cover no output pixel, with their total cases."""
+        cfg = self.config
+        present = set(np.unique(self.code_grid).tolist())
+        totals = self.table.groupby(cfg.code_col)[cfg.value_col].sum()
+        return totals[~totals.index.isin(present)].rename("cases").reset_index()
+
+    def year(self, year: int) -> xr.Dataset:
+        """One year's cube with dims (time, lat, lon)."""
+        cfg = self.config
+        part = self.table[self.table["week"].dt.year == year]
+        weeks = np.sort(part["week"].unique())
+        codes = np.unique(self.code_grid[self.code_grid >= 0])
+        matrix = (part.pivot_table(index=cfg.code_col, columns="week", values=cfg.value_col, aggfunc="first")
+                  .reindex(index=codes, columns=weeks))
+        values = np.vstack([matrix.to_numpy(dtype=np.float32), np.full((1, len(weeks)), np.nan, np.float32)])
+        index = np.full(self.code_grid.shape, len(codes), dtype=np.int64)  # last row is all NaN
+        inside = self.code_grid >= 0
+        index[inside] = np.searchsorted(codes, self.code_grid[inside])
+        cases = np.moveaxis(values[index], -1, 0)
+        static = np.broadcast_to(self.code_grid.astype(np.int32), cases.shape)
+        coords = {"time": weeks, "lat": cfg.lats, "lon": cfg.lons}
+        return xr.Dataset({cfg.value_col: (("time", "lat", "lon"), cases),
+                           cfg.code_col: (("time", "lat", "lon"), np.ascontiguousarray(static))}, coords=coords)
+
+    def years(self) -> list[int]:
+        return sorted(self.table["week"].dt.year.unique().tolist())
+
+    def run(self) -> list[str]:
+        """Writes one NetCDF per year; returns the paths."""
+        cfg = self.config
+        os.makedirs(cfg.output_dir, exist_ok=True)
+        paths = []
+        for year in tqdm(self.years(), desc="Writing case cube"):
+            path = os.path.join(cfg.output_dir, cfg.file_pattern.format(year=year))
+            self.year(year).to_netcdf(path)
+            paths.append(path)
+        return paths
+
 
 # -----------------
 # Preprocessing

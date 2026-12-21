@@ -42,7 +42,7 @@ from models import (
 )
 from definitions import DATA_PATH, ROOT_DIR, SM_DATA_PATH
 from models.transformer import DenguePredictor
-from models.model_utils import SoilMoistureData
+from models.model_utils import SoilMoistureData, TerrainLayer, MultiStaticLayer
 
 
 def latin_box():
@@ -72,6 +72,10 @@ def load_model(checkpoint_path: str, cfg: dict, num_zones: int, device: torch.de
         titok_backbone=cfg["titok_backbone"],
         titok_num_latent_tokens=cfg["titok_num_latent_tokens"],
         add_sm=cfg.get("add_sm", False),
+        static_in_ch=cfg.get("static_in_ch", 1),
+        add_static_1km=cfg.get("add_static_1km", False),
+        zone_embed_dim=cfg.get("zone_embed_dim", 128),
+        zone_dropout=cfg.get("zone_dropout", 0.0),
     ).to(device)
 
     state = torch.load(checkpoint_path, map_location=device, weights_only=False)
@@ -200,8 +204,13 @@ def main():
                         help="Enable soil moisture branch (restricts data to 2016-2022)")
     parser.add_argument("--sm_data_path", type=str, default=SM_DATA_PATH,
                         help="Root directory of SM_[A|D]_YYYYMMDD.tif files (required with --add_sm)")
+    parser.add_argument("--fao_path", type=str, default=None,
+                        help="Directory containing elevation.tif and slope_mean.tif. "
+                             "Enables FAO terrain static channels (static_in_ch → 3).")
     parser.add_argument("--gpw_path", type=str, default=None,
                         help="Path to GPWv4 data directory. If given, adds a per-capita risk panel.")
+    parser.add_argument("--travel_time_path", type=str, default=None,
+                        help="Path to travel-time-to-cities GeoTIFF at native resolution.")
     args = parser.parse_args()
 
     if args.add_sm and not args.sm_data_path:
@@ -241,13 +250,35 @@ def main():
     era5   = ERA5Daily(era5_path, T_max=63, min_date=start_date, max_date=end_date,
                        weekly_cache_dir=shared_cache_dir)
     viirs  = VIIRSData(viirs_data_path, min_date=start_date, max_date=end_date)
-    static = StaticLayer(risk_raster_path, nodata=-3.3999999521443642e+38)
+    risk_layer = StaticLayer(risk_raster_path, nodata=-3.3999999521443642e+38)
+    if args.fao_path:
+        from pathlib import Path as _Path
+        _fao = _Path(args.fao_path)
+        static = MultiStaticLayer([
+            risk_layer,
+            TerrainLayer(_fao / "elevation.tif"),
+            TerrainLayer(_fao / "slope_mean.tif"),
+        ])
+        cfg["static_in_ch"] = 3
+        print(f"FAO terrain loaded from {args.fao_path} (static_in_ch=3)")
+    else:
+        static = risk_layer
+        cfg["static_in_ch"] = 1
 
     soil_moisture = None
     if args.add_sm:
         soil_moisture = SoilMoistureData(args.sm_data_path,
                                          min_date=start_date, max_date=end_date,
                                          cache_dir=shared_cache_dir)
+
+    static_1km = None
+    if args.travel_time_path:
+        from pathlib import Path as _Path
+        static_1km = TerrainLayer(_Path(args.travel_time_path))
+        cfg["add_static_1km"] = True
+        print(f"Travel time loaded from {args.travel_time_path} (native resolution, new branch)")
+    else:
+        cfg["add_static_1km"] = False
 
     full_dataset = DengueDataset(
         viirs, era5, static, x_spatial, y,
@@ -257,6 +288,7 @@ def main():
         num_zones=num_zones,
         loss_fn=args.loss_fn,
         soil_moisture=soil_moisture,
+        static_1km=static_1km,
     )
 
     train_size = int(args.train_split * len(full_dataset))
@@ -291,18 +323,25 @@ def main():
         if item is None:
             continue
 
+        # Unpack dynamically — mirrors the DengueDataset tuple layout
+        it = list(item)
+        x_static_1km = None
+        if args.travel_time_path:
+            x_static_1km = it[3]
+            it = it[:3] + it[4:]
+        x_sm = None
         if args.add_sm:
-            x_high, x_med, x_static, x_suit, x_cond, x_sm, y_val = item
+            x_high, x_med, x_static, x_suit, x_cond, x_sm, y_val = it
         else:
-            x_high, x_med, x_static, x_suit, x_cond, y_val = item
-            x_sm = None
+            x_high, x_med, x_static, x_suit, x_cond, y_val = it
 
-        x_high_b   = x_high.unsqueeze(0).to(device)
-        x_med_b    = x_med.unsqueeze(0).to(device)
-        x_static_b = x_static.unsqueeze(0).to(device)
-        x_suit_b   = x_suit.unsqueeze(0).to(device)
-        x_cond_b   = x_cond.unsqueeze(0).to(device)
-        x_sm_b     = x_sm.unsqueeze(0).to(device) if x_sm is not None else None
+        x_high_b        = x_high.unsqueeze(0).to(device)
+        x_med_b         = x_med.unsqueeze(0).to(device)
+        x_static_b      = x_static.unsqueeze(0).to(device)
+        x_suit_b        = x_suit.unsqueeze(0).to(device)
+        x_cond_b        = x_cond.unsqueeze(0).to(device)
+        x_sm_b          = x_sm.unsqueeze(0).to(device) if x_sm is not None else None
+        x_static_1km_b  = x_static_1km.unsqueeze(0).to(device) if x_static_1km is not None else None
 
         x_high_b   = torch.nan_to_num(x_high_b,   nan=0.0)
         x_med_b    = torch.nan_to_num(x_med_b,    nan=0.0)
@@ -312,7 +351,8 @@ def main():
             x_sm_b = torch.nan_to_num(x_sm_b, nan=0.0)
 
         with torch.no_grad():
-            pred = model(x_high_b, x_med_b, x_static_b, x_suit_b, x_cond_b, x_sm_b)
+            pred = model(x_high_b, x_med_b, x_static_b, x_suit_b, x_cond_b, x_sm_b,
+                         x_static_1km=x_static_1km_b)
 
         pred_cpu = pred[0].cpu()
         zone_map = x_cond.squeeze().long()

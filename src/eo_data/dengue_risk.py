@@ -32,7 +32,7 @@ def load_nightlights_data(tif_dir, n_sample_times=0, reproject:bool=False) -> xr
     arrays, times, bad_files = [], [], []
     for f in tqdm(files):
         try:
-            arr = rioxarray.open_rasterio(f, chunks=True).isel(band=0)
+            arr = rioxarray.open_rasterio(f, masked=True, chunks=True).isel(band=0)
             if reproject:
                 arr = arr.rio.reproject("EPSG:4326")
             if len(arrays) >= n_sample_times and n_sample_times !=0:
@@ -48,7 +48,6 @@ def load_nightlights_data(tif_dir, n_sample_times=0, reproject:bool=False) -> xr
         raise RuntimeError("No valid raster files could be opened.")
 
     da = xr.concat(arrays, dim="time").assign_coords(time=("time", times))
-    da = da * 0.0001
     da = da.chunk({"y": 1000, "x": 1000})
     return da
 

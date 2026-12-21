@@ -3,6 +3,8 @@ import torch.nn as nn
 import timm
 import torch.nn.functional as F
 
+from .temporal import Mamba2TemporalMixer
+
 
 import torch
 import torch.nn as nn
@@ -227,7 +229,8 @@ class HighResBranch(nn.Module):
 
 
 class MediumResBranchAttention(nn.Module):
-    def __init__(self, in_ch=2, out_dim=128, hidden_dim=128, num_heads=4):
+    def __init__(self, in_ch=2, out_dim=128, hidden_dim=128, num_heads=4,
+                 temporal_encoder: str = "transformer") -> None:
         super().__init__()
 
         # Spatial CNN encoder — extracts local spatial features per timestep
@@ -250,9 +253,15 @@ class MediumResBranchAttention(nn.Module):
         self.pre_norm = nn.LayerNorm(hidden_dim)
 
         # Temporal attention across timesteps
-        self.temporal_attn = nn.MultiheadAttention(
-            embed_dim=hidden_dim, num_heads=num_heads, batch_first=True
-        )
+        self.temporal_encoder = temporal_encoder
+        if temporal_encoder == "transformer":
+            self.temporal_attn = nn.MultiheadAttention(
+                embed_dim=hidden_dim, num_heads=num_heads, batch_first=True
+            )
+        elif temporal_encoder == "mamba2":
+            self.temporal_mixer = Mamba2TemporalMixer(hidden_dim)
+        else:
+            raise ValueError(f"Unknown ERA5 temporal encoder: {temporal_encoder!r}")
         self.post_norm = nn.LayerNorm(hidden_dim)
         self.fc = nn.Linear(hidden_dim, out_dim)
 
@@ -274,8 +283,11 @@ class MediumResBranchAttention(nn.Module):
         residual = feat2d
         feat2d = self.pre_norm(feat2d)                # LayerNorm before attention
         # Temporal self-attention with residual
-        attn_out, _ = self.temporal_attn(feat2d, feat2d, feat2d)  # [B, T, hidden_dim]
-        feat2d = residual + attn_out          # residual connection
+        if self.temporal_encoder == "mamba2":
+            temporal = self.temporal_mixer(feat2d)
+        else:
+            temporal, _ = self.temporal_attn(feat2d, feat2d, feat2d)
+        feat2d = residual + temporal
 
         feat2d = self.post_norm(feat2d)
         # Pool over time
@@ -284,33 +296,51 @@ class MediumResBranchAttention(nn.Module):
         return self.fc(feat)                           # [B, out_dim]
     
 class ZoneEmbeddingBlock(nn.Module):
-    def __init__(self, num_zones, embed_dim):
+    def __init__(self, num_zones, embed_dim, dropout: float = 0.0):
         super().__init__()
         # +1 to reserve index 0 as padding token for out-of-zone pixels
         self.embedding = nn.Embedding(num_zones + 1, embed_dim, padding_idx=0)
-        self.pool = nn.AdaptiveAvgPool2d(1)
-        self.flatten = nn.Flatten(1)
+        self.dropout   = nn.Dropout(p=dropout)
+        self.pool      = nn.AdaptiveAvgPool2d(1)
+        self.flatten   = nn.Flatten(1)
+        # Controlled externally by the training loop (both are no-ops at default values)
+        self.embed_scale: float = 1.0   # annealing multiplier [0, 1]
+        self.mask_prob:   float = 0.0   # fraction of batch samples to zero-mask
 
     def forward(self, x):
         # x: [B, 1, 1, H, W],[B, 1, H, W] or [B, H, W]
         if x.dim() == 5:
             x = x.squeeze(1).squeeze(1).long() # [B, H, W]
-        
         if x.dim() == 4:
             x = x.squeeze(1)           # [B, H, W]
-        
         x = x.long()
         x = (x + 1).clamp(0, self.embedding.num_embeddings - 1)  # -1 → 0 (padding)
 
         out = self.embedding(x)        # [B, H, W, embed_dim]
         out = out.permute(0, 3, 1, 2)  # [B, embed_dim, H, W]
+        out = self.dropout(out)
         out = self.pool(out)           # [B, embed_dim, 1, 1]
-        return self.flatten(out)       # [B, embed_dim]
+        out = self.flatten(out)        # [B, embed_dim]
+
+        # Sample-level masking: zero the embedding for a random subset of items in the
+        # batch so the model learns to predict from EO features alone when zone is absent.
+        if self.training and self.mask_prob > 0.0:
+            keep = torch.bernoulli(
+                torch.full((out.shape[0], 1), 1.0 - self.mask_prob, device=out.device)
+            )
+            out = out * keep            # broadcast over embed_dim
+
+        # Annealing: scale down the embedding contribution over epochs.
+        if self.embed_scale != 1.0:
+            out = out * self.embed_scale
+
+        return out
 
 
 class StaticBranch(nn.Module):
     def __init__(self, in_ch=1, out_dim=128):
         super().__init__()
+        self.out_dim = out_dim
         self.encoder = nn.Sequential(
             nn.Conv2d(in_ch, 16, 3, padding=1),
             nn.BatchNorm2d(16),
@@ -360,7 +390,15 @@ class DenguePredictor(nn.Module):
                  add_lc=False,
                  lc_num_classes=18,
                  lc_embed_dim=16,
-                 lc_out=128):
+                 lc_out=128,
+                 # --- 1 km static branch (e.g. travel time to cities) ---
+                 add_static_1km=False,
+                 static_1km_in_ch=1,
+                 static_1km_out=64,
+                 # --- Zone embedding regularisation ---
+                 zone_embed_dim=128,   # embedding table dimensionality (was equal to static_out)
+                 zone_dropout=0.0,    # feature-level dropout inside the embedding branch
+                 era5_temporal_encoder: str = "transformer"):
         super().__init__()
 
         # High-res branch: standard Swin OR TiTok-based
@@ -380,10 +418,12 @@ class DenguePredictor(nn.Module):
                 swin_model=swin_model
             )
 
-        self.med_branch    = MediumResBranchAttention(out_dim=med_out,    in_ch=med_in_ch)
+        self.med_branch = MediumResBranchAttention(
+            out_dim=med_out, in_ch=med_in_ch, temporal_encoder=era5_temporal_encoder,
+        )
         self.static_branch = StaticBranch(out_dim=static_out, in_ch=static_in_ch)
         self.suit_branch   = StaticBranch(out_dim=suit_out,   in_ch=suit_in_ch)
-        self.zone_branch   = ZoneEmbeddingBlock(num_zones, static_out)
+        self.zone_branch   = ZoneEmbeddingBlock(num_zones, zone_embed_dim, dropout=zone_dropout)
 
         # Optional soil moisture branch (same architecture as ERA5 medium branch)
         self.add_sm = add_sm
@@ -399,16 +439,23 @@ class DenguePredictor(nn.Module):
                 out_dim=lc_out,
             )
 
+        # Optional 1 km static branch (e.g. travel time to cities)
+        self.add_static_1km = add_static_1km
+        if add_static_1km:
+            self.static_1km_branch = StaticBranch(out_dim=static_1km_out, in_ch=static_1km_in_ch)
+
         # Output configuration
         self.output_size = output_size
         self.output_channels = output_channels
         self.decoder_channels = decoder_channels
 
-        total_in = high_out + med_out + static_out + suit_out + static_out
+        total_in = high_out + med_out + static_out + suit_out + zone_embed_dim
         if add_sm:
             total_in += sm_out
         if add_lc:
             total_in += lc_out
+        if add_static_1km:
+            total_in += static_1km_out
         H, W = output_size
         proj_pixels = decoder_channels * H * W
         self.fc = nn.Sequential(
@@ -424,7 +471,8 @@ class DenguePredictor(nn.Module):
             nn.Conv2d(decoder_channels, output_channels, kernel_size=1)
         )
 
-    def forward(self, x_high, x_med, x_static, x_suit, x_cond, x_sm=None, x_lc=None):
+    def forward(self, x_high, x_med, x_static, x_suit, x_cond,
+                x_sm=None, x_lc=None, x_static_1km=None):
         f_high   = self.high_branch(x_high)
         f_med    = self.med_branch(x_med)
         f_static = self.static_branch(x_static)
@@ -436,6 +484,8 @@ class DenguePredictor(nn.Module):
             parts.append(self.sm_branch(x_sm))
         if self.add_lc and x_lc is not None:
             parts.append(self.lc_branch(x_lc))
+        if self.add_static_1km and x_static_1km is not None:
+            parts.append(self.static_1km_branch(x_static_1km))
 
         fusion = torch.cat(parts, dim=1)
 

@@ -201,12 +201,14 @@ def main(config: dict | None = None, checkpoint_epoch: int | None = None, sample
         collate_skip_none,
     )
     from models.model_utils import (
-        masked_custom_loss, 
-        EarlyStopping, 
-        nan_checks_replace, 
+        masked_custom_loss,
+        EarlyStopping,
+        nan_checks_replace,
         debug_nan,
         standardize_tensor,
-        export_batches
+        export_batches,
+        TerrainLayer,
+        MultiStaticLayer,
     )
     from definitions import DATA_PATH
     from modis_majortom.utils import latin_box, init_logging
@@ -328,13 +330,38 @@ def main(config: dict | None = None, checkpoint_epoch: int | None = None, sample
     x_spatial = XarraySpatioTemporalDataset(ds_cases, variables=["FAO_GAUL_code"], T_max=1)
     era5 = ERA5Daily(era5_path, T_max=63, T_offset=1, min_date=start_date, max_date=end_date)
     viirs = VIIRSData(viirs_data_path, min_date=start_date, max_date=end_date, n_bands=2)
-    static = StaticLayer(risk_raster_path, nodata=-3.3999999521443642e+38)
+    risk_layer = StaticLayer(risk_raster_path, nodata=-3.3999999521443642e+38)
+    static_in_ch = 1
+    fao_path = cfg.get("fao_path", None)
+    if fao_path in (None, "", "none", "None"):
+        fao_path = None
+    if fao_path is not None:
+        from pathlib import Path as _Path
+        _fao = _Path(fao_path)
+        elev_layer   = TerrainLayer(_fao / "elevation.tif")
+        slope_layer  = TerrainLayer(_fao / "slope_mean.tif")
+        static       = MultiStaticLayer([risk_layer, elev_layer, slope_layer])
+        static_in_ch = 3
+        logger.info(f"FAO terrain loaded from {fao_path} (elevation + slope_mean, static_in_ch=3)")
+    else:
+        static = risk_layer
+
+    add_static_1km = False
+    static_1km = None
+    travel_time_path = cfg.get("travel_time_path", None)
+    if travel_time_path is not None:
+        from pathlib import Path as _Path
+        static_1km = TerrainLayer(_Path(travel_time_path))
+        add_static_1km = True
+        cfg["add_static_1km"] = True
+        logger.info(f"Travel-time-to-cities loaded from {travel_time_path} (native resolution, new branch)")
 
     # Use shared cache directory that persists across runs (not inside run-specific directory)
     shared_cache_dir = base_dir / "dataset_cache"
-    full_dataset = DengueDataset(viirs, era5, static, x_spatial, y, bbox=latin_box(), 
-                                 skip_era5_bounds=True, cache_dir=shared_cache_dir, 
-                                 num_zones=num_zones, loss_fn=cfg["loss_fn"])
+    full_dataset = DengueDataset(viirs, era5, static, x_spatial, y, bbox=latin_box(),
+                                 skip_era5_bounds=True, cache_dir=shared_cache_dir,
+                                 num_zones=num_zones, loss_fn=cfg["loss_fn"],
+                                 static_1km=static_1km)
 
 
     logger.info(f"Dataset bbox clipped to ERA5 valid extent: {full_dataset.bbox}")
@@ -417,11 +444,14 @@ def main(config: dict | None = None, checkpoint_epoch: int | None = None, sample
             use_titok=True,
             high_in_ch=2,
             med_in_ch=18,
-            static_in_ch=1,
+            static_in_ch=static_in_ch,
             num_zones=num_zones,
             titok_backbone='vit_base_patch16_224.mae',
-            titok_num_latent_tokens=16,   # more aggressive compression for sparse nightlights
-            titok_patch_size=256
+            titok_num_latent_tokens=16,
+            titok_patch_size=256,
+            add_static_1km=add_static_1km,
+            zone_embed_dim=cfg.get("zone_embed_dim", 128),
+            zone_dropout=cfg.get("zone_dropout", 0.0),
         ).to(device)
     else:
         logger.info("Using Swin model as high res branch")
@@ -429,8 +459,11 @@ def main(config: dict | None = None, checkpoint_epoch: int | None = None, sample
             swin_model="swin_tiny_patch4_window7_224.ms_in1k",
             high_in_ch=2,
             med_in_ch=18,
-            static_in_ch=1,
-            num_zones=num_zones 
+            static_in_ch=static_in_ch,
+            num_zones=num_zones,
+            add_static_1km=add_static_1km,
+            zone_embed_dim=cfg.get("zone_embed_dim", 128),
+            zone_dropout=cfg.get("zone_dropout", 0.0),
         ).to(device)
 
     # Wrap model with DDP if enabled

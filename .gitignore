@@ -21,3 +21,19 @@ __pycache__/
 *.png
 *.sh
 *.tar.gz
+# Job and analysis scripts stay local
+scripts/
+*.pbs
+*.pbs.bak
+
+# Tool and run artefacts
+graphify-out/
+.cache/
+.nextflow/
+.nextflow.log*
+.nextflow.pid
+work/
+diagnostics_out/
+*.o[0-9]*
+*.bak
+*.bak_*

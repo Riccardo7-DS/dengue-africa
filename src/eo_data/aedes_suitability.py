@@ -3,16 +3,26 @@ aedes_suitability.py
 
 Monthly climatic suitability index for Aedes mosquito activity.
 
-Two formulations, depending on available ERA5 variables:
+Three formulations, in order of preference by available ERA5 variables:
 
-A) Full atmospheric formulation (requires t2m, d2m, tp):
+C) Full formulation (requires t2m, d2m, tp, swvl1):
+
+        S = ST × SH × SR × SS
+
+   ST  temperature suitability — Gaussian centred at 29 °C (from t2m)
+   SH  atmospheric humidity suitability — logistic on RH [%] derived from
+       t2m / d2m via the Magnus formula (inflection at 60 %, scale 10)
+   SR  rainfall suitability — 1 − exp(−P/80), P in mm/month
+   SS  soil saturation suitability — logistic on swvl1 (top 0–7 cm layer,
+       m³/m³); inflection at θ_fc = 0.20 (approximate field capacity),
+       scale 0.03.  When soil exceeds field capacity, surface puddles
+       form and larval breeding sites persist → SS → 1.
+
+A) Atmospheric formulation (requires t2m, d2m, tp; no swvl1):
 
         S = ST × SH × SR
 
-   ST  temperature suitability — Gaussian centred at 29 °C
-   SH  atmospheric humidity suitability — logistic on RH [%] derived from
-       t2m / d2m via the Magnus formula
-   SR  rainfall suitability — 1 − exp(−P/80), P in mm/month
+   Same as C without the soil term (SS = 1).
 
 B) Land-surface formulation (ERA5-Land reduced set: skt, pev, e, tp):
 
@@ -28,18 +38,23 @@ The EF-based SM term is NOT a substitute for atmospheric RH.  It encodes
 a distinct ecological constraint: the degree to which the land surface is
 moisture-limited vs. energy-limited.  High EF → wet surface → low
 desiccation stress → higher mosquito persistence and larval site survival.
-When t2m + d2m are available, use formulation A (SH); otherwise use B (SM).
+When t2m + d2m are available, use formulations A or C (SH); otherwise use B.
+
+SS (soil saturation) is independent of SH: SH measures atmospheric drying
+stress on adult mosquitoes; SS measures whether the land surface is wet
+enough to sustain larval breeding sites.  Both improve skill in Africa's
+strongly seasonal semi-arid environments where RH alone is insufficient.
 
 Entry points
 ------------
-compute_suitability(T, RH, P, lag_P)
-    Formulation A: atmospheric RH. Units: T °C, RH %, P mm/month.
+compute_suitability(T, RH, P, lag_P, swvl1)
+    Formulation C (with swvl1) or A (without). Units: T °C, RH %, P mm/month.
 
 compute_suitability_surface(T, EF, P, lag_P)
     Formulation B: evaporative fraction. Units: T °C, EF ∈ [0,1], P mm/month.
 
 from_era5_dataset(ds, lag_months)
-    Auto-selects A or B based on available variables.
+    Auto-selects C, A, or B based on available variables.
 
 load_monthly(era5_path, lag_months)
     Load, aggregate, compute S, return xarray DataArray.
@@ -99,13 +114,37 @@ def rainfall_suitability(P: np.ndarray) -> np.ndarray:
     return np.clip(1.0 - np.exp(-P / 80.0), 0.0, 1.0)
 
 
+def soil_saturation_suitability(swvl1: np.ndarray, theta_fc: float = 0.20) -> np.ndarray:
+    """SS: soil saturation suitability for larval breeding sites.
+
+    Uses volumetric soil water content of the top ERA5-Land layer (0–7 cm),
+    swvl1 in m³/m³.  A logistic centred at field capacity (θ_fc ≈ 0.20 m³/m³)
+    with a narrow scale (0.03) sharply separates dry soils (no puddles) from
+    near-saturated soils (transient standing water → larval habitat).
+
+        swvl1 = 0.05 (arid)          → SS ≈ 0.00
+        swvl1 = 0.20 (field capacity) → SS = 0.50
+        swvl1 = 0.35 (wet/saturated)  → SS ≈ 1.00
+
+    This term is ecologically independent of SH (atmospheric humidity): SH
+    captures desiccation stress on adult mosquitoes; SS captures whether the
+    land surface retains enough water for larval breeding sites to persist.
+    Both constraints are active simultaneously in semi-arid Africa.
+    """
+    swvl1 = np.clip(swvl1, 0.0, 1.0)
+    return np.clip(1.0 / (1.0 + np.exp(-(swvl1 - theta_fc) / 0.03)), 0.0, 1.0)
+
+
 def compute_suitability(
     T: np.ndarray,
     RH: np.ndarray,
     P: np.ndarray,
     lag_P: np.ndarray | None = None,
+    swvl1: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Formulation A: S = ST × SH × SR (atmospheric RH path).
+    """Formulation C/A: S = ST × SH × SR [× SS] (atmospheric RH path).
+
+    Uses Formulation C (with soil term) when swvl1 is provided, else A.
 
     Parameters
     ----------
@@ -113,11 +152,15 @@ def compute_suitability(
     RH    : relative humidity [%], shape (..., H, W)
     P     : total precipitation [mm/month], shape (..., H, W)
     lag_P : if given, SR uses this (previous-month precipitation) instead of P
+    swvl1 : volumetric soil water content top layer [m³/m³]; enables SS term
     """
     ST = temperature_suitability(T)
     SH = humidity_suitability(RH)
     SR = rainfall_suitability(lag_P if lag_P is not None else P)
-    return np.clip(ST * SH * SR, 0.0, 1.0).astype(np.float32)
+    S  = ST * SH * SR
+    if swvl1 is not None:
+        S = S * soil_saturation_suitability(swvl1)
+    return np.clip(S, 0.0, 1.0).astype(np.float32)
 
 
 def compute_suitability_surface(
@@ -218,10 +261,23 @@ def from_era5_dataset(
         P_m = P_m.shift(time=lag_months, fill_value=0.0)
 
     # ── choose formulation ────────────────────────────────────────────────
-    has_atm = ("t2m" in ds_m) and ("d2m" in ds_m)
-    has_sfc = ("skt" in ds_m) and ("e" in ds_m) and ("pev" in ds_m)
+    has_atm  = ("t2m" in ds_m) and ("d2m" in ds_m)
+    has_soil = "swvl1" in ds_m
+    has_sfc  = ("skt" in ds_m) and ("e" in ds_m) and ("pev" in ds_m)
 
-    if has_atm:
+    if has_atm and has_soil:
+        formulation = "C_full"
+        T     = (ds_m["t2m"] - 273.15).values
+        RH    = _rh_from_dewpoint(ds_m["t2m"], ds_m["d2m"]).values
+        swvl1 = ds_m["swvl1"].values
+        S     = compute_suitability(T, RH, P_m.values, swvl1=swvl1)
+        ref_da = ds_m["t2m"]
+        formula_str = (
+            "ST×SH×SR×SS; ST=Gauss(T,29,6), SH=sigmoid((RH-60)/10), "
+            "SR=1-exp(-P/80), SS=sigmoid((swvl1-0.20)/0.03)"
+        )
+
+    elif has_atm:
         formulation = "A_atmospheric"
         T  = (ds_m["t2m"] - 273.15).values
         RH = _rh_from_dewpoint(ds_m["t2m"], ds_m["d2m"]).values
@@ -260,7 +316,7 @@ def from_era5_dataset(
         attrs={
             "long_name": "Monthly Aedes climatic suitability index",
             "units": "1",
-            "formulation": formulation,
+            "formulation": formulation,   # C_full | A_atmospheric | B_surface
             "formula": formula_str,
         },
     )

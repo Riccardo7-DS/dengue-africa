@@ -263,14 +263,14 @@ class EarlyStopping:
             return []
         
     def save_checkpoint(self, val_loss, model_dict, epoch, save_path, n_save=3):
-        """Saves model when validation loss decreases and removes older checkpoints."""
-        
+        """Saves model when validation RMSLE improves and removes older checkpoints."""
+
         checkpoint_path = os.path.join(save_path, f"checkpoint_epoch_{epoch}")
         os.makedirs(checkpoint_path, exist_ok=True)
 
         if self.verbose:
             logger.info(
-                f"Validation loss decreased ({self.val_loss_min:.6f} --> {val_loss:.6f}). "
+                f"Validation RMSLE improved ({self.val_loss_min:.6f} --> {val_loss:.6f}). "
                 f"Saving model trained with {epoch} epochs..."
             )
         self.val_loss_min = val_loss
@@ -908,6 +908,35 @@ def mask_mbe(preds, labels, mask, return_value=True):
             return loss
         
 
+def negbin_nll(log_lam: torch.Tensor, y: torch.Tensor, log_alpha: torch.Tensor,
+               truncated: torch.Tensor | None = None) -> torch.Tensor:
+    """Per-observation negative-binomial (NB2) negative log-likelihood, log-mean parameterised.
+
+    NB2: mean lam = exp(log_lam), variance lam + alpha * lam^2, alpha = exp(log_alpha) (a scalar,
+    learned). With r = 1/alpha:
+        -log p(y) = -lgamma(y + r) + lgamma(r) + lgamma(y + 1) - r*log(r/(r+lam)) - y*log(lam/(r+lam))
+    As alpha -> 0 this tends to the Poisson NLL including lgamma(y + 1). Real-valued y (partial-district
+    scaling) is allowed. truncated (bool, same shape as y): observations that exist only because y > 0
+    get the zero-truncated likelihood, i.e. NLL + log(1 - P(0)), P(0) = (r/(r+lam))^r.
+    """
+    # float64: lgamma(y + r) - lgamma(r) cancels catastrophically in float32 when alpha is small
+    # (r = 1/alpha large). Zone-level tensors only, so the cost is negligible.
+    out_dtype = log_lam.dtype
+    log_lam, y = log_lam.double(), y.double()
+    log_alpha = log_alpha.double()
+    log_r = -log_alpha
+    r = torch.exp(log_r)
+    log_r_plus_lam = torch.logaddexp(log_r.expand_as(log_lam), log_lam)
+    ll = (torch.lgamma(y + r) - torch.lgamma(r) - torch.lgamma(y + 1.0)
+          + r * (log_r - log_r_plus_lam) + y * (log_lam - log_r_plus_lam))
+    nll = -ll
+    if truncated is not None and bool(truncated.any()):
+        log_p0 = r * (log_r - log_r_plus_lam)
+        trunc_term = torch.log((-torch.expm1(log_p0)).clamp(min=1e-12))
+        nll = nll + trunc_term * truncated.to(nll.dtype)
+    return nll.to(out_dtype)
+
+
 class MaskedAdmin2Loss():
     def __init__(self, loss_fn, num_zones, device, pop_weights=None, log_zone_pop=None):
         self.device = device
@@ -1010,7 +1039,8 @@ class MaskedAdmin2Loss():
 
         return pop_max + torch.log(pop_exp + 1e-8)
 
-    def zone_loss(self, pred, target, zone_map, pop_map=None, normalize_exposure=False):
+    def zone_loss(self, pred, target, zone_map, pop_map=None, normalize_exposure=False,
+                  truncated=None, log_alpha=None):
         """
         pred:     [B, 1, H, W]  — model output (pixel log per-capita risk)
         target:   [B, num_zones] — ground truth zone-level case counts
@@ -1054,8 +1084,21 @@ class MaskedAdmin2Loss():
             preds_for_loss  = zone_preds
             target_for_loss = target
 
-        loss = self.loss_fn(preds_for_loss[valid_mask], target_for_loss[valid_mask])
-        return loss
+        if log_alpha is not None:
+            # Negative binomial (NB2, Poisson-gamma mixture): mean lam, variance lam + alpha*lam^2.
+            p_v, t_v = preds_for_loss[valid_mask], target_for_loss[valid_mask]
+            trunc = truncated[valid_mask] if truncated is not None else None
+            return negbin_nll(p_v, t_v, log_alpha, trunc).mean()
+        if truncated is None or not bool((truncated & valid_mask).any()):
+            return self.loss_fn(preds_for_loss[valid_mask], target_for_loss[valid_mask])
+        # Zero-truncated Poisson for observations that exist only because cases were > 0
+        # (sources listing positive weeks only): NLL + log(1 - exp(-lambda)).
+        p_v, t_v = preds_for_loss[valid_mask], target_for_loss[valid_mask]
+        nll = F.poisson_nll_loss(p_v, t_v, log_input=True, reduction="none")
+        lam = torch.exp(p_v)
+        trunc_term = torch.log((-torch.expm1(-lam)).clamp(min=1e-12))
+        nll = nll + trunc_term * truncated[valid_mask].float()
+        return nll.mean()
     
     def weighted_zone_loss(self, zone_preds, target, valid_mask, weights):
         diff = (zone_preds - target) ** 2
@@ -1136,6 +1179,38 @@ class StaticLayer(RasterDataset):
 
 
 
+
+
+class TerrainLayer(StaticLayer):
+    """Single-band GeoTIFF (elevation or slope) matched to the risk-raster grid."""
+    filename_glob = "*.tif"
+    nodata = float("nan")
+
+    def __init__(self, path, nodata=float("nan")):
+        super().__init__(paths=str(path))
+        self.nodata = nodata
+
+    def _merge_files(self, filepaths, query, band_indexes=None):
+        tensor = super(StaticLayer, self)._merge_files(filepaths, query, band_indexes).float()
+        if self.nodata is not None and not (isinstance(self.nodata, float) and np.isnan(self.nodata)):
+            mask = torch.abs(tensor - self.nodata) < abs(self.nodata) * 1e-3
+            tensor[mask] = float("nan")
+        return tensor
+
+
+class MultiStaticLayer:
+    """Wraps multiple RasterDataset layers and concatenates them channel-wise."""
+
+    def __init__(self, layers: list):
+        self.layers = layers
+
+    def __getitem__(self, query):
+        parts = [layer[query]["image"].float() for layer in self.layers]
+        return {"image": torch.cat(parts, dim=0)}
+
+    @property
+    def n_channels(self) -> int:
+        return len(self.layers)
 
 
 class XarraySpatioTemporalDataset(RasterDataset):
@@ -1347,11 +1422,16 @@ class LandCoverData:
     Falls back to the nearest available year when exact year is missing.
     """
 
-    def __init__(self, root, target_size: tuple = (102, 102)):
+    def __init__(self, root, target_size: tuple = (102, 102), north_up: bool = False):
         import re
 
         self.root = Path(root)
         self.target_size = target_size
+        # north_up=False keeps the behaviour of every run before 2026-12-16: with descending latitudes
+        # (all MCD12Q1 files) the crop is already north-up and the flip below turned it south-up, i.e.
+        # land cover was upside down within each patch relative to VIIRS, ERA5 and population.
+        # north_up=True (training.py --lc_north_up) returns it north-up like the other inputs.
+        self.north_up = north_up
 
         self._index: dict = {}
         year_re = re.compile(r"(20\d{2})")
@@ -1414,7 +1494,10 @@ class LandCoverData:
             zx = W / arr.shape[1]
             resampled = zoom(arr, (zy, zx), order=0, prefilter=False)
             # Flip to standard top-left = N,W orientation if lat was descending
-            if not lat_asc:
+            if self.north_up:
+                if lat_asc:
+                    resampled = resampled[::-1, :]
+            elif not lat_asc:
                 resampled = resampled[::-1, :]
             dst_arr[0] = resampled[:H, :W]
 
@@ -1431,18 +1514,14 @@ class GPWv4Population:
     All available epochs are pre-loaded into RAM as float32 numpy arrays
     for fork-safety in DataLoader workers.
 
-    Epoch assignment (no interpolation, per spec):
-      year < 2016  → 2010  (covers training years 2012–2015)
-      year < 2020  → 2015  (2016–2019)
-      year ≥ 2020  → 2020
+    Epoch assignment: picks the latest available epoch whose year ≤ the sample
+    year (i.e. no future population data). If all epochs are after the sample
+    year, falls back to the earliest epoch.
 
     __getitem__(x_slice, y_slice, year_or_timestamp)
         Returns Tensor[H, W] of population counts aggregated to target_size.
         NaN pixels in source (no-data) are treated as zero population.
     """
-
-    _EPOCH_BREAKS = [(2016, 2010), (2020, 2015)]   # (threshold, epoch_if_below)
-    _FALLBACK_EPOCH = 2020
 
     def __init__(self, root, target_size: tuple = (86, 86)):
         import re as _re
@@ -1487,13 +1566,8 @@ class GPWv4Population:
         logger.info(f"GPWv4Population: total population in domain = {self.total_population:.0f}")
 
     def _assign_epoch(self, year: int) -> int:
-        for threshold, epoch in self._EPOCH_BREAKS:
-            if year < threshold:
-                break_epoch = epoch
-                if break_epoch in self._cache:
-                    return break_epoch
-        # fallback: nearest available epoch
-        return min(self._available_epochs, key=lambda e: abs(e - year))
+        candidates = [e for e in self._available_epochs if e <= year]
+        return max(candidates) if candidates else min(self._available_epochs)
 
     def __getitem__(self, query) -> torch.Tensor:
         """
@@ -1951,6 +2025,7 @@ class ERA5Daily:
         min_date=None,
         max_date=None,
         weekly_cache_dir=None,
+        complete_weeks: bool = False,
     ):
         import xarray as xr
         from pathlib import Path
@@ -1960,6 +2035,7 @@ class ERA5Daily:
         self.T_max = int(math.ceil(T_max / 7))
         logger.info(f"ERA5 dataset initialized with T_max={self.T_max} weeks (T_offset={T_offset} days)")
         self.T_offset = T_offset
+        self.complete_weeks = complete_weeks
         self.transform = transform
 
         # Check for pre-computed weekly zarr cache (avoids on-the-fly resampling in __getitem__)
@@ -2042,10 +2118,12 @@ class ERA5Daily:
         """
         Convert ERA5 dataset to weekly resolution using
         physically meaningful aggregations.
-        
-        Fluxes -> weekly sum
-        Temperatures -> weekly mean, min, max
-        
+
+        Fluxes  → weekly sum
+        Temperatures → weekly mean, min, max
+        Relative humidity → derived daily from t2m + d2m via August-Roche-Magnus,
+                            then aggregated to weekly mean, min, max.
+
         Parameters
         ----------
         ds : xr.Dataset
@@ -2053,55 +2131,61 @@ class ERA5Daily:
             Resampling frequency (default Monday-based weeks)
         week_label : str
             'left' or 'right' for week labeling
-            
+
         Returns
         -------
         xr.Dataset
             Weekly aggregated dataset
         """
-        
+        import numpy as np
+
         # Define groups
-        sum_vars = ["tp", "pev", "e"]
-        temp_vars = ["skt", "stl1", "stl2", "stl3", "stl4"]
-        
-        # Keep only variables present
-        sum_vars = [v for v in sum_vars if v in ds]
+        sum_vars  = ["tp", "pev", "e"]
+        # swvl1 (top-layer volumetric soil water content) added 2026-09-19 —
+        # gets the same mean/min/max weekly stats as the other temp_vars.
+        # Raises the ERA5 weekly cache from 24 -> 27 channels; any run using
+        # it needs --med_in_ch 33 (27 + 6 seasonal/geo encoding), not 30.
+        temp_vars = ["t2m", "skt", "stl1", "stl2", "stl3", "stl4", "swvl1"]
+
+        # Keep only variables present in this dataset slice
+        sum_vars  = [v for v in sum_vars  if v in ds]
         temp_vars = [v for v in temp_vars if v in ds]
-        
-        # --- Fluxes (sum)
+
+        # --- Relative humidity: compute daily, then aggregate weekly ----------
+        # August-Roche-Magnus approximation (Murray 1967):
+        #   RH = 100 × exp(a·Td/(b+Td)) / exp(a·T/(b+T))   [T, Td in °C]
+        # Using a=17.625, b=243.04 (WMO recommended constants).
+        rh_vars = []
+        if "t2m" in ds and "d2m" in ds:
+            T_c  = ds["t2m"] - 273.15   # Kelvin → Celsius
+            Td_c = ds["d2m"] - 273.15
+            A, B = 17.625, 243.04
+            rh_daily = 100.0 * (
+                np.exp(A * Td_c / (B + Td_c)) / np.exp(A * T_c / (B + T_c))
+            )
+            # Physical bounds: RH ∈ [0, 100] %
+            ds = ds.assign(rh=rh_daily.clip(0.0, 100.0))
+            rh_vars = ["rh"]
+
+        # --- Fluxes (sum) -----------------------------------------------------
         weekly_sum = (
             ds[sum_vars]
             .resample(time=week_freq, label=week_label)
             .sum()
         )
-        
-        # --- Temperature statistics
-        weekly_mean = (
-            ds[temp_vars]
-            .resample(time=week_freq, label=week_label)
-            .mean()
-        )
-        
-        weekly_min = (
-            ds[temp_vars]
-            .resample(time=week_freq, label=week_label)
-            .min()
-        )
-        
-        weekly_max = (
-            ds[temp_vars]
-            .resample(time=week_freq, label=week_label)
-            .max()
-        )
-        
-        # Rename to avoid overwriting
-        weekly_mean = weekly_mean.rename({v: f"{v}_mean" for v in temp_vars})
-        weekly_min  = weekly_min.rename({v: f"{v}_min"  for v in temp_vars})
-        weekly_max  = weekly_max.rename({v: f"{v}_max"  for v in temp_vars})
-        
-        # Merge all
+
+        # --- Temperature + RH statistics (mean / min / max) ------------------
+        stat_vars = temp_vars + rh_vars
+        weekly_mean = ds[stat_vars].resample(time=week_freq, label=week_label).mean()
+        weekly_min  = ds[stat_vars].resample(time=week_freq, label=week_label).min()
+        weekly_max  = ds[stat_vars].resample(time=week_freq, label=week_label).max()
+
+        weekly_mean = weekly_mean.rename({v: f"{v}_mean" for v in stat_vars})
+        weekly_min  = weekly_min.rename( {v: f"{v}_min"  for v in stat_vars})
+        weekly_max  = weekly_max.rename( {v: f"{v}_max"  for v in stat_vars})
+
         ds_weekly = xr.merge([weekly_sum, weekly_mean, weekly_min, weekly_max])
-        
+
         return ds_weekly
 
     def _normalize_coords(self, ds):
@@ -2137,6 +2221,13 @@ class ERA5Daily:
 
         if self._weekly_cache is not None:
             # Fast path: read pre-computed weekly data directly from zarr cache
+            # W-MON bins are right-closed and labeled by their left boundary.
+            if self.complete_weeks:
+                bin_width = pd.Timedelta(days=7)
+                t_slice = slice(
+                    pd.Timestamp(t_slice.start) - bin_width,
+                    pd.Timestamp(t_slice.stop) - bin_width,
+                )
             ds_sel = self._weekly_cache.sel(
                 time=slice(t_slice.start, t_slice.stop),
                 x=slice(x_slice.start, x_slice.stop),
@@ -2211,13 +2302,21 @@ class DengueDataset(torch.utils.data.Dataset):
         bbox=None,
         skip_era5_bounds=False,
         cache_dir=None,
+        cache_tag: str = "",
+        patch_selection: Literal["labels", "geography"] = "labels",
+        sampler_stride: int | None = None,
+        label_cells: int = 86,
+        coverage_pop=None,
+        zone_pop_total=None,
+        coverage_min: float = 0.5,
         soil_moisture=None,
         land_cover=None,
         population=None,
-        suitability=None):
+        suitability=None,
+        static_1km=None,
+        zero_viirs=False):
 
-
-
+        self.zero_viirs = zero_viirs
         self.viirs = viirs
         self.era5 = era5
         self.static = static
@@ -2227,7 +2326,28 @@ class DengueDataset(torch.utils.data.Dataset):
         self.land_cover = land_cover
         self.population = population
         self.suitability = suitability
+        self.static_1km = static_1km
         self.cache_dir = cache_dir
+        # Labels decide which patches are valid, so the cache name must also identify them.
+        self.cache_tag = cache_tag
+        # "labels": a patch-week is used if >= y_valid_threshold of its label pixels are finite.
+        # "geography": if >= y_valid_threshold of its pixels lie in a study district and at least
+        # one district pixel has a label, so selection does not depend on how much was reported.
+        # "coverage": the geography rule without the label condition (dense dumps only, 2026-12-13).
+        self.patch_selection = patch_selection
+        # Sampler stride in VIIRS pixels (None = patch size, i.e. abutting input tiles). The label grid
+        # (patch_size_y = 86 cells of 1/24 deg) covers only the top-left 3.58 deg of a 1024-px (4.27 deg)
+        # input patch, so abutting input tiles leave ~16-cell strips with no label or prediction.
+        # 860 px = 86 label cells makes the label tiles abut (inputs overlap). Dense dumps only (2026-12-14).
+        self.sampler_stride = sampler_stride
+        # Partial-district correction: coverage_pop is population on the label grid (same coords
+        # as y), zone_pop_total the population of each remapped zone. A district cut by the patch
+        # edge gets target = reported total x (population share inside the patch), and is dropped
+        # (NaN) when that share is below coverage_min.
+        self.coverage_pop = coverage_pop
+        self.zone_pop_total = (torch.as_tensor(zone_pop_total, dtype=torch.float32)
+                               if zone_pop_total is not None else None)
+        self.coverage_min = coverage_min
         self.skip_era5_bounds = skip_era5_bounds
         self.loss_fn = loss_fn
         self.num_zones = num_zones
@@ -2242,6 +2362,10 @@ class DengueDataset(torch.utils.data.Dataset):
         self.patch_size_static = patch_sizes.get("static", (512, 512))
         self.patch_size_y = patch_sizes.get("y", (86, 86))
         self.patch_size_spatial_cond = patch_sizes.get("spatial_conditioning", (86, 86))
+        # 2026-12-14: label_cells=102 makes the label grid cover the whole 1024-px (4.27 deg) input patch,
+        # the extent from which population (GPWv4Population) and the static/risk layers are resized.
+        if label_cells != 86:
+            self.patch_size_y = self.patch_size_spatial_cond = (label_cells, label_cells)
         self.patch_size_sm   = patch_sizes.get("soil_moisture",  (512, 512))
         self.patch_size_suit = patch_sizes.get("suitability",    (43,  43))
 
@@ -2355,12 +2479,20 @@ class DengueDataset(torch.utils.data.Dataset):
             t_viirs = t_week.to_period("M").to_timestamp()
             self.time_pairs.append((t_week, t_viirs))
 
-        # ---- Build spatial grid ONCE using random time ----
-        sample_idx = 5
+        # ---- Build spatial grid ONCE using a time within VIIRS coverage ----
+        # VIIRS nighttime lights start ~April 2012; if start_date predates that,
+        # time_pairs[5] would be in 2000 and the rtree query would return no tiles.
+        _VIIRS_START = pd.Timestamp("2012-06-01")
+        sample_idx = next(
+            (i for i, (_, t_viirs) in enumerate(self.time_pairs)
+             if t_viirs >= _VIIRS_START),
+            len(self.time_pairs) - 1,
+        )
 
         sampler = GridGeoSampler(
             self.viirs,
             size=self.patch_size,
+            stride=self.sampler_stride,
             roi=self.bbox,
             toi=pd.Interval(self.time_pairs[sample_idx][1], 
                             self.time_pairs[sample_idx][0]),
@@ -2419,17 +2551,16 @@ class DengueDataset(torch.utils.data.Dataset):
         else:
             raise ValueError(f"Unexpected tensor shape {tensor.shape}")
 
+        # Crop any dimension that is too large (keeps the top-left), then pad any that is too small.
+        # 2026-12-14: before, a crop returned early, so a patch larger in one dimension and smaller in the other
+        # (an east-edge tile with --sampler_stride 860: 102 x 79 cells) kept the short side and broke batching.
+        # No patch of the default stride had that shape, so earlier runs are unaffected.
+        if h > target_h or w > target_w:
+            tensor = tensor[..., :target_h, :target_w]
+            h, w = min(h, target_h), min(w, target_w)
         pad_h = target_h - h
         pad_w = target_w - w
-
-        if pad_h < 0 or pad_w < 0:
-            # If larger (should not happen), crop
-            if tensor.ndim == 5:
-                tensor = tensor[:, :, :, :target_h, :target_w]
-            elif tensor.ndim == 4:
-                tensor = tensor[:, :, :target_h, :target_w]
-            elif tensor.ndim == 3:
-                tensor = tensor[:, :target_h, :target_w]
+        if pad_h == 0 and pad_w == 0:
             return tensor
 
         # pad format: (left, right, top, bottom)
@@ -2456,7 +2587,8 @@ class DengueDataset(torch.utils.data.Dataset):
                 f"valid_indices_"
                 f"{len(self.time_pairs)}t_"
                 f"{len(self.spatial_queries)}s_"
-                f"{time_hash}_v3.pkl"
+                f"{time_hash}"
+                f"{'_' + self.cache_tag if self.cache_tag else ''}_v4.pkl"
             )
 
             cache_file = Path(self.cache_dir) / cache_name
@@ -2525,10 +2657,28 @@ class DengueDataset(torch.utils.data.Dataset):
             if arr.size == 0:
                 continue
 
-            # Valid ratio per time step — fully vectorized, no Python loop
-            valid_ratios = np.isfinite(arr).reshape(arr.shape[0], -1).mean(axis=1)  # (T,)
+            if self.patch_selection == "geography":
+                code = self.spatial_conditioning.ds.sel(
+                    x=slice(x_slice.start, x_slice.stop), y=y_sel,
+                )["FAO_GAUL_code"].values                        # (T, H, W), remapped, -1 outside
+                in_zone = code >= 0
+                zone_share = in_zone.reshape(in_zone.shape[0], -1).mean(axis=1)
+                labelled = (np.isfinite(arr) & in_zone).reshape(arr.shape[0], -1).any(axis=1)
+                keep = (zone_share >= self.y_valid_threshold) & labelled
+            elif self.patch_selection == "coverage":
+                # 2026-12-13 (E4 hybrid): every patch-week whose pixels lie >= y_valid_threshold in study
+                # districts, reported or not. For dense prediction dumps only; never for training.
+                code = self.spatial_conditioning.ds.sel(
+                    x=slice(x_slice.start, x_slice.stop), y=y_sel,
+                )["FAO_GAUL_code"].values
+                in_zone = code >= 0
+                keep = in_zone.reshape(in_zone.shape[0], -1).mean(axis=1) >= self.y_valid_threshold
+            else:
+                # Valid ratio per time step — fully vectorized, no Python loop
+                valid_ratios = np.isfinite(arr).reshape(arr.shape[0], -1).mean(axis=1)  # (T,)
+                keep = valid_ratios >= self.y_valid_threshold
 
-            for time_idx in np.where(valid_ratios >= self.y_valid_threshold)[0].tolist():
+            for time_idx in np.where(keep)[0].tolist():
                 self.valid_indices.append((spatial_idx, time_idx))
 
         if len(self.valid_indices) == 0:
@@ -2581,14 +2731,19 @@ class DengueDataset(torch.utils.data.Dataset):
         ))
         try:
             t0 = time.perf_counter()
-            x_high    = self._pad_to_size(self.viirs[query_viirs]["image"].float(), *self.patch_size)
+            if self.zero_viirs:
+                x_high = torch.zeros(3, *self.patch_size, dtype=torch.float32)
+            else:
+                x_high = self._pad_to_size(self.viirs[query_viirs]["image"].float(), *self.patch_size)
             timings["viirs"] = time.perf_counter() - t0
             t0 = time.perf_counter()
             x_med     = self._pad_to_size(self.era5[query_previous_n_days]["image"].float(), *self.patch_size_era5)
-            # Append sin/cos-of-day-of-year channels: [T, C, H, W] → [T, C+2, H, W]
+            # Append seasonal + geographic channels: [T, C, H, W] → [T, C+6, H, W]
             _n_weeks  = x_med.shape[0]
             _week_ts  = weekly_timestamps_for_window(t_week, _n_weeks)
-            x_med     = append_seasonal_encoding_tensor(x_med, _week_ts)
+            _lat_ctr  = (float(y_slice.start) + float(y_slice.stop)) / 2.0
+            _lon_ctr  = (float(x_slice.start) + float(x_slice.stop)) / 2.0
+            x_med     = append_seasonal_encoding_tensor(x_med, _week_ts, lat=_lat_ctr, lon=_lon_ctr)
             timings["era5"] = time.perf_counter() - t0
             t0 = time.perf_counter()
             x_static  = self._pad_to_size(self.static[static_query]["image"].float(), *self.patch_size_static)
@@ -2631,6 +2786,14 @@ class DengueDataset(torch.utils.data.Dataset):
                     x_sm = self._pad_to_size(x_sm, *self.patch_size_sm)
                 timings["sm"] = time.perf_counter() - t0
 
+            # Optional native-resolution static branch (e.g. travel time to cities)
+            x_static_1km = None
+            if self.static_1km is not None:
+                t0 = time.perf_counter()
+                x_static_1km = self.static_1km[(x_slice, y_slice)]["image"].float()
+                x_static_1km = torch.nan_to_num(x_static_1km, nan=0.0)
+                timings["static_1km"] = time.perf_counter() - t0
+
             total = sum(timings.values())
             if total > 5.0:
                 logger.warning(
@@ -2662,6 +2825,20 @@ class DengueDataset(torch.utils.data.Dataset):
                     torch.full_like(zone_sums, float('nan'))
                 )  # [num_zones]
 
+                if self.coverage_pop is not None and self.zone_pop_total is not None:
+                    pop_2d = self._pad_to_size(self.coverage_pop[query_current]["image"].float(),
+                                               *self.patch_size_y)
+                    pop_2d = torch.nan_to_num(pop_2d.view(zone_map.shape), nan=0.0)
+                    in_zone = zone_map >= 0
+                    pop_in = torch.zeros(self.num_zones, dtype=torch.float32)
+                    pop_in.scatter_add_(0, zone_map[in_zone].view(-1), pop_2d[in_zone].view(-1))
+                    share = (pop_in / self.zone_pop_total.clamp(min=1e-6)).clamp(max=1.0)
+                    y_val = torch.where(share >= self.coverage_min, y_val * share,
+                                        torch.full_like(y_val, float('nan')))
+                    # Kept for models/test_dump_weekly.py (main process, num_workers=0 only): the
+                    # population share by which this sample's district labels were scaled.
+                    self._last_share = share
+
                 # Population exposure map for this patch/year — [H, W]
                 pop_map = None
                 if self.population is not None:
@@ -2674,21 +2851,22 @@ class DengueDataset(torch.utils.data.Dataset):
                 y_val = y_spatial  # [1, H, W] — original pixel-level behaviour
                 pop_map = None     # not used outside poisson mode
 
-            if x_sm is not None and x_lc is not None:
-                if pop_map is not None:
-                    return x_high, x_med, x_static, x_suit, x_cond, x_sm, x_lc, pop_map, y_val
-                return x_high, x_med, x_static, x_suit, x_cond, x_sm, x_lc, y_val
+            # Build return tuple dynamically.
+            # Fixed layout: x_high, x_med, x_static, [x_static_1km,] x_suit, x_cond,
+            #               [x_sm,] [x_lc,] [pop_map,] y_val
+            # pop_map is always second-to-last when present (training.py reads items[-2]).
+            out = [x_high, x_med, x_static]
+            if x_static_1km is not None:
+                out.append(x_static_1km)
+            out.extend([x_suit, x_cond])
             if x_sm is not None:
-                if pop_map is not None:
-                    return x_high, x_med, x_static, x_suit, x_cond, x_sm, pop_map, y_val
-                return x_high, x_med, x_static, x_suit, x_cond, x_sm, y_val
+                out.append(x_sm)
             if x_lc is not None:
-                if pop_map is not None:
-                    return x_high, x_med, x_static, x_suit, x_cond, x_lc, pop_map, y_val
-                return x_high, x_med, x_static, x_suit, x_cond, x_lc, y_val
+                out.append(x_lc)
             if pop_map is not None:
-                return x_high, x_med, x_static, x_suit, x_cond, pop_map, y_val
-            return x_high, x_med, x_static, x_suit, x_cond, y_val
+                out.append(pop_map)
+            out.append(y_val)
+            return tuple(out)
 
         except Exception as e:
             logger.error(f"Error loading patch at spatial_idx={spatial_idx}, time_idx={time_idx}: {e}")
