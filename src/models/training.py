@@ -983,7 +983,7 @@ def _model_static_input(x_static: torch.Tensor, pop_map, zero_risk: bool) -> tor
 
 def censor_zero_blocks(codes: np.ndarray, labels: np.ndarray, times: np.ndarray, censor_codes,
                        share: float, seed: int, until) -> tuple[np.ndarray, dict]:
-    """E1 censoring experiment (NEXT_STEPS.md): mimic positive-only reporting in districts that do
+    """E1 censoring experiment (docs/next_steps.md): mimic positive-only reporting in districts that do
     report zeros. Each (district, calendar year) up to `until` gets one uniform draw from `seed`;
     blocks with draw < `share` lose their zeros (-> NaN) and their positive weeks are flagged
     zero-truncated (negated, as for ARG/COL/PER). The draws do not depend on `share`, so the blocks
@@ -1694,7 +1694,7 @@ def main(config: dict | None = None):
             if rank == 0:
                 logger.info(f"Positive-only labels up to {until} removed: {int(drop.sum())} label pixels")
 
-    # E2 region hold-out (NEXT_STEPS.md): districts listed in --exclude_zones_csv leave training and
+    # E2 region hold-out (docs/next_steps.md): districts listed in --exclude_zones_csv leave training and
     # validation exactly like countries outside --countries (code -1, label NaN). Not applied with
     # --test_only, where the same file instead marks them as unseen in the hold-out LUT below.
     exclude_codes = None
@@ -1708,7 +1708,7 @@ def main(config: dict | None = None):
                 logger.info(f"Excluded {len(exclude_codes)} zone codes from {cfg['exclude_zones_csv']} "
                             f"(set to -1/NaN for training and validation)")
 
-    # E1 censoring (NEXT_STEPS.md): positive-only reporting imposed on district-year blocks that do
+    # E1 censoring (docs/next_steps.md): positive-only reporting imposed on district-year blocks that do
     # report zeros, up to --censor_until (default --val_end), so test labels keep their zeros.
     if cfg.get("censor_zero_share") is not None and not cfg.get("test_only", False):
         if zone_country is None:

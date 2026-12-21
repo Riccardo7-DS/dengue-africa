@@ -1,6 +1,6 @@
 # V15 ladder: findings
 
-Written 2026-12-21. The pre-specified plan and its deviations are in `docs/v15_evaluation_plan.md`. All numbers are the mean over seeds 0–2 unless stated; intervals are 95% paired cluster-bootstrap intervals over units.
+Written 2026-12-21. The pre-specified plan and its deviations are in `docs/v15/evaluation_plan.md`. All numbers are the mean over seeds 0–2 unless stated; intervals are 95% paired cluster-bootstrap intervals over units.
 
 ## Experiments
 
