@@ -17,6 +17,9 @@
 # Before anything is extracted the job re-scores 48 samples and compares them with the existing weekly dump of the
 # same checkpoint; it stops if they differ (wrong checkpoint, ERA5 variable order, normalisation).
 # Output: outputs/bhee/embeddings/s1_br_<job>_<variant>/{era5,viirs,lc,static_*,terrain,access,raw_*}.npz, meta.json
+# START_DATE (default 2012-03-19): first target week. With 2012-01-01 the current code asks for ERA5 back to October 2011
+# and rebuilds the shared weekly cache (about an hour, written in place, so a killed job would leave a broken cache).
+# 2012-03-19 is covered by the existing cache; only the first 11 weeks of 2012 are missing from the output.
 module load PrgEnv-nvidia
 export HF_HOME=/lustre/projects/1001/rdercole/dengue-africa/.cache/huggingface
 export HF_HUB_OFFLINE=1
@@ -77,4 +80,5 @@ uv run --no-sync python -m bhee.extract_embeddings \
     --bbox=-55,-118.5,33,-34.277344 \
     --truncated_countries ARGENTINA,COLOMBIA,PERU,PARAGUAY \
     --truncated_from BRAZIL:2022-01-01,ECUADOR:2014-01-01,MEXICO:2014-01-01 \
-    --checkpoint $EP --checkpoint_run $RUN --patch_selection coverage --coverage_threshold 0.05 --holdout_train_countries "BRAZIL"
+    --checkpoint $EP --checkpoint_run $RUN --patch_selection coverage --coverage_threshold 0.05 --holdout_train_countries "BRAZIL" \
+    --start_date ${START_DATE:-2012-03-19}

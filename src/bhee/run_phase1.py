@@ -1,7 +1,11 @@
 """Phase 1: the BH-EE baseline, leave-one-country-out, at each local-data budget.
 
+Source model, two stages (default): each source country is fitted alone under a weak prior, then the country estimates of
+all countries but the target are pooled by MCMC. "joint" is the single variational fit of all sources; checks.py shows
+that it understates the spread between countries, so it is kept only to reproduce the first runs.
+
 For every target country, horizon and model: (1) fit the hierarchy on the other countries' labels known before the
-first issue date, (2) freeze the global parameters, (3) update only the target's country and district parameters on its
+first issue date, (2) freeze the global parameters, (3) update only the target's country and district parameters (NUTS up to NUTS_ROWS local rows, else SVI) on its
 last k months (k = 0: the transfer prior itself), (4) score the evaluation period.
 
 Periods: V = 2019-01..2020-02 (model choice), B = 2022-2024 (test).
@@ -9,7 +13,7 @@ Budgets: months of local labels; "full" = every label since 2013. Model "endemic
 the strict zero-shot scenario; the other models at k = 0 are "parameter transfer" (recent cases are inputs).
 
 Usage  PYTHONPATH=src python -m bhee.run_phase1 --horizon 1 --period B --models country_us --targets PERU --tag x
-Output outputs/bhee/phase1/<period>/scores_<tag>.csv, rows_<tag>.parquet, params_<tag>.csv
+Output outputs/bhee/phase1_v3/<period>/scores_<tag>.csv, rows_<tag>.parquet, params_<tag>.csv
 """
 from __future__ import annotations
 
@@ -21,13 +25,15 @@ import numpy as np
 import pandas as pd
 
 from bhee.data import ROOT, PanelRows, build_design
-from bhee.inference import fit_nuts, fit_svi, sample_prior, transfer_prior
+from bhee.inference import (fit_nuts, fit_source_country, fit_svi, pool_countries, sample_prior,
+                            transfer_prior)
 from bhee.model import SPECS, arrays, draws_mu
 from bhee.scoring import score_rows, summarise
 
 PERIODS = {"V": ("2019-01-01", "2020-02-29"), "B": ("2022-01-01", "2024-12-31")}
 TARGETS = ("ARGENTINA", "BOLIVIA", "BRAZIL", "COLOMBIA", "MEXICO", "NICARAGUA", "PANAMA", "PARAGUAY", "PERU",
            "VENEZUELA")
+NUTS_ROWS = 4000
 KEEP = ["zone", "week", "admin1", "y", "truncated", "log_score", "pred", "crps", "lo80", "hi80", "lo95", "hi95", "pit"]
 
 
@@ -38,22 +44,32 @@ def main() -> None:
     ap.add_argument("--models", nargs="+", default=["country_us"], choices=SPECS)
     ap.add_argument("--targets", nargs="+", default=list(TARGETS))
     ap.add_argument("--budgets", nargs="+", default=["0", "1", "3", "6", "12", "21", "full"])
-    ap.add_argument("--max_units", type=int, default=100, help="source districts per country")
+    ap.add_argument("--source", choices=("two_stage", "joint"), default="two_stage")
+    ap.add_argument("--max_units", type=int, default=300, help="source districts per country")
     ap.add_argument("--steps", type=int, default=2500)
     ap.add_argument("--target_steps", type=int, default=1500)
     ap.add_argument("--draws", type=int, default=200)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--nuts", action="store_true", help="NUTS for the target step (small countries)")
+    ap.add_argument("--nuts_rows", type=int, default=NUTS_ROWS, help="NUTS for the target step up to this many local rows, "
+                    "SVI above; the variational fit is too narrow in the tails when local data are few")
     ap.add_argument("--tag", required=True)
-    ap.add_argument("--out", type=Path, default=ROOT / "outputs/bhee/phase1")
+    ap.add_argument("--out", type=Path, default=ROOT / "outputs/bhee/phase1_v3")
     a = ap.parse_args()
     out = a.out / a.period
     out.mkdir(parents=True, exist_ok=True)
     t0, t1 = map(pd.Timestamp, PERIODS[a.period])
     P = PanelRows()
-    scores, rows, params = [], [], []
+    scores, rows, params, stage1 = [], [], [], {}
+    if a.source == "two_stage":
+        src = P.source(a.horizon, None, a.max_units, a.seed, eval_start=t0)
+        for name in a.models:
+            t = time.time()
+            for c, g in src.groupby("country"):
+                stage1[name, c], info = fit_source_country(build_design(g.reset_index(drop=True)), SPECS[name], a.steps, a.seed)
+                if abs(info["loss_change"]) > 0.005:
+                    print(f"note: {name} {c} source fit still moving, loss change {info['loss_change']:.1e}", flush=True)
+            print(f"[h={a.horizon} {a.period}] {name}: {len(src):,} source rows, {time.time() - t:.0f}s", flush=True)
     for target in [t.replace("_", " ") for t in a.targets]:
-        src = build_design(P.source(a.horizon, target, a.max_units, a.seed, eval_start=t0))
         data = {}
         for b in a.budgets:
             sup, ev = P.target(a.horizon, target, None if b == "full" else int(b), eval_start=t0, eval_end=t1)
@@ -63,18 +79,22 @@ def main() -> None:
             continue
         for name in a.models:
             spec, t = SPECS[name], time.time()
-            post, info = fit_svi(src, spec, steps=a.steps, seed=a.seed)
-            prior = transfer_prior(post, spec)
-            print(f"[h={a.horizon} {a.period}] {target} {name}: {len(src):,} source rows, "
-                  f"{info['seconds']:.0f}s, loss change {info['loss_change']:.1e}", flush=True)
+            if a.source == "two_stage":
+                prior, q = pool_countries([v for (m, c), v in stage1.items() if m == name and c != target], spec, a.seed)
+                info = f"pooled, {q['divergences']} divergences, R-hat {q['max_rhat']:.3f}"
+            else:
+                post, i = fit_svi(build_design(P.source(a.horizon, target, a.max_units, a.seed, eval_start=t0)), spec,
+                                  steps=a.steps, seed=a.seed)
+                prior, info = transfer_prior(post, spec), f"joint, loss change {i['loss_change']:.1e}"
+            print(f"[h={a.horizon} {a.period}] {target} {name}: {info}", flush=True)
             for b, (sup, ev) in data.items():
                 units = np.sort(pd.concat([sup["zone"], ev["zone"]]).unique())
                 dev = build_design(ev, [target], units)
                 fi = {}
                 if len(sup):
                     dsup = build_design(sup, [target], units)
-                    fit = fit_nuts if a.nuts else fit_svi
-                    kw = {} if a.nuts else {"steps": a.target_steps, "n_draws": a.draws}
+                    nuts = len(sup) <= a.nuts_rows
+                    fit, kw = (fit_nuts, {}) if nuts else (fit_svi, {"steps": a.target_steps, "n_draws": a.draws})
                     pt, fi = fit(dsup, spec, prior, seed=a.seed, **kw)
                 else:
                     pt = sample_prior(dev, spec, prior, a.draws, a.seed)

@@ -100,3 +100,31 @@ def test_year_level_widens_what_one_short_season_can_say():
         sd[year] = np.asarray(few["a"]).std()
     assert .5 < prior["ysd_a"] < 1.2
     assert sd[True] > 2 * sd[False] and sd[True] > .3
+
+
+@pytest.mark.parametrize("mu,alpha", [(.02, 1.), (.5, 20.), (3., .5), (60., 30.)])
+def test_truncated_draws_follow_the_truncated_distribution(mu, alpha):
+    z = sample_y(np.full((100000, 1), mu), np.full((100000, 1), np.log(alpha)), np.ones(1), np.random.default_rng(3))[:, 0]
+    r = 1 / alpha
+    k = np.array([1, 2, 5, 30, 60, 300])
+    p0 = nbinom.pmf(0, r, r / (r + mu))
+    cdf = (nbinom.cdf(k, r, r / (r + mu)) - p0) / (1 - p0)
+    assert z.min() >= 1 and np.allclose((z[:, None] <= k).mean(0), cdf, atol=.006)
+
+
+def test_two_stage_pooling_recovers_mean_and_spread():
+    """Exact Gaussian country likelihoods: the pooled mean and spread must match the generating values."""
+    from bhee.inference import _prior_vector, pool_countries
+    spec = Spec(year=True)
+    m0, _, hs = _prior_vector(spec)
+    rng = np.random.default_rng(0)
+    g, sd = m0 + .3 * hs, .8 * hs
+    st = []
+    for _ in range(40):
+        se = .2 * hs
+        x = rng.normal(rng.normal(g, sd), se)
+        st.append({"precision": np.diag(1 / se ** 2), "linear": x / se ** 2})
+    prior, q = pool_countries(st, spec, warmup=300, draws=300)
+    assert q["max_rhat"] < 1.05 and q["divergences"] == 0
+    assert np.all(np.abs(q["g"].mean(0) - g) < 4 * sd / np.sqrt(40)) and np.allclose(q["sd"].mean(0) / sd, 1, atol=.45)
+    assert set(prior) >= {"a_mean", "a_sd", "tau_log_mean", "ysd_a", "ysd_k", "ysd_log_alpha"}

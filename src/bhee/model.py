@@ -9,7 +9,8 @@ O: own mean cases over the 4 weeks to the origin; S: neighbour incidence x popul
 The local, spatial and last-year coefficients are lambda = K w_own, phi = K w_nbr, psi = K w_ly with K = exp(k): the
 total K alone decides the stability of the recursion (the neighbour weights sum to 1), and a coefficient near 0 is a
 bounded weight, not a log coefficient drifting to -inf, so the spread between countries stays transferable.
-Country parameters are drawn from global normals; u_i and v_i are district effects. Random effects are non-centred.
+Country parameters are drawn from global normals; u_i and v_i are district effects. The joint source
+model is centred (years of data per country), the target model non-centred (short records).
 With Spec.year, a_c, k_c and log alpha_c each get a country-by-calendar-year deviation whose spread is learned from the
 source countries and frozen for the target. Weeks of one season are not independent evidence on a country: without this
 level a few quiet months fix a_c and alpha_c far too tightly. Forecast years get new draws of the deviation.
@@ -133,7 +134,10 @@ def year_levels(p: dict, b: str, n: int, prior: dict, fitting: bool) -> None:
     The data only see the e_j. They are sampled from their marginal prior N(m, s^2 11' + t^2 I) and the level is
     drawn afterwards from its exact normal conditional given them. (Sampling c and e_j - c separately leaves a nearly
     flat ridge in short records, on which variational fits understate the uncertainty of c by about half.)"""
-    m, s, t = prior[f"{b}_mean"][0], prior[f"{b}_sd"][0], jnp.asarray(prior[f"ysd_{b}"])
+    m, s = prior[f"{b}_mean"][0], prior[f"{b}_sd"][0]
+    # frozen spread for a target; unknown when a source country is fitted on its own (inference.fit_source_country)
+    t = (jnp.asarray(prior[f"ysd_{b}"]) if f"ysd_{b}" in prior else
+         jnp.exp(prior[f"ysd_log_{b}"][0] + prior[f"ysd_log_{b}"][1] * numpyro.sample(f"ysd_{b}_z", dist.Normal(0, 1))))
     e = None
     if n:
         L = jnp.linalg.cholesky(s ** 2 + (t ** 2 + 1e-8) * jnp.eye(n))
@@ -147,7 +151,7 @@ def year_levels(p: dict, b: str, n: int, prior: dict, fitting: bool) -> None:
     numpyro.deterministic(f"ysd_{b}", t)
 
 
-def bhee(d: dict, spec: Spec, prior: dict | None = None):
+def bhee(d: dict, spec: Spec, prior: dict | None = None, centred: bool = True):
     """prior=None: joint model of the source countries. Otherwise `prior` maps "<block>_mean", "<block>_sd",
     "tau_log_mean", "tau_log_sd", "omega" to frozen values from the sources, and only the target country's
     parameters and unit effects are free."""
@@ -166,8 +170,10 @@ def bhee(d: dict, spec: Spec, prior: dict | None = None):
         g = numpyro.sample(f"{b}_mean", dist.Normal(m0, s0).expand([dim]).to_event(1))
         if spec.country:
             sd = numpyro.sample(f"{b}_sd", dist.HalfNormal(hs).expand([dim]).to_event(1))
-            z = numpyro.sample(f"{b}_z", dist.Normal(0, 1).expand([C, dim]).to_event(2))
-            p[b] = g + sd * z
+            if centred:
+                p[b] = numpyro.sample(f"{b}_c", dist.Normal(g, sd).expand([C, dim]).to_event(2))
+            else:
+                p[b] = g + sd * numpyro.sample(f"{b}_z", dist.Normal(0, 1).expand([C, dim]).to_event(2))
         else:
             p[b] = jnp.broadcast_to(g, (C, dim))
     if spec.unit_intercept:
@@ -178,7 +184,11 @@ def bhee(d: dict, spec: Spec, prior: dict | None = None):
             m, s = prior["tau_log_mean"], prior["tau_log_sd"]
         tz = numpyro.sample("tau_z", dist.Normal(0, 1).expand([C]).to_event(1))
         p["tau"] = numpyro.deterministic("tau", jnp.exp(m + s * tz))
-        p["u"] = p["tau"][d["unit_country"]] * numpyro.sample("u_z", dist.Normal(0, 1).expand([U]).to_event(1))
+        if prior is None and centred:
+            uc = d["unit_country"]
+            p["u"] = numpyro.sample("u_c", dist.Normal(p["a"][uc, 0], p["tau"][uc]).to_event(1)) - p["a"][uc, 0]
+        else:
+            p["u"] = p["tau"][d["unit_country"]] * numpyro.sample("u_z", dist.Normal(0, 1).expand([U]).to_event(1))
     if spec.unit_own:
         om = numpyro.sample("omega", dist.HalfNormal(0.3)) if prior is None else prior["omega"]
         p["v"] = om * numpyro.sample("v_z", dist.Normal(0, 1).expand([U]).to_event(1))
@@ -187,7 +197,8 @@ def bhee(d: dict, spec: Spec, prior: dict | None = None):
             break
         s = numpyro.sample(f"ysd_{b}", dist.HalfNormal(YEAR[b]))
         if fitting:
-            p[f"y_{b}"] = s * numpyro.sample(f"y_{b}_z", dist.Normal(0, 1).expand([d["n_cy"]]).to_event(1))
+            p[f"y_{b}"] = (numpyro.sample(f"y_{b}_c", dist.Normal(0, s).expand([d["n_cy"]]).to_event(1)) if centred else
+                           s * numpyro.sample(f"y_{b}_z", dist.Normal(0, 1).expand([d["n_cy"]]).to_event(1)))
     for k, v in p.items():
         if k != "tau":
             numpyro.deterministic(k, v)

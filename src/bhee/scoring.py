@@ -16,19 +16,45 @@ def nb_logpmf(y, mu, log_alpha, trunc):
 
 
 def sample_y(mu, log_alpha, trunc, rng, cap=1e9):
-    """One draw per element. Truncated rows are drawn by inversion from NB | Y > 0 via its CDF."""
+    """One draw per element; truncated rows are drawn from NB | Y > 0."""
     r = np.exp(-np.clip(log_alpha, -8, 4))
     mu = np.clip(mu, 1e-10, cap)
-    y = rng.poisson(np.clip(rng.gamma(np.broadcast_to(r, mu.shape)) * mu / r, 0, cap)).astype(float)
+    r = np.broadcast_to(r, mu.shape)
+    y = rng.poisson(np.clip(rng.gamma(r) * mu / r, 0, cap)).astype(float)
     t = np.broadcast_to(trunc > 0, mu.shape) & (y == 0)
     if t.any():
-        rr, m = np.broadcast_to(r, mu.shape)[t], mu[t]
-        prob = rr / (rr + m)
-        p0 = np.exp(rr * np.log(prob))
-        from scipy.stats import nbinom
-        q = nbinom.ppf(np.clip(p0 + rng.random(t.sum()) * (1 - p0), 0, 1 - 1e-12), rr, prob)
-        y[t] = np.where(np.isfinite(q), np.maximum(q, 1), 1)
+        y[t] = _positive_nb(mu[t], r[t], rng)
     return y
+
+
+def _positive_nb(m, r, rng, rejections: int = 4, steps: int = 40):
+    """NB draws given Y > 0: a few rejection rounds, then inversion by the pmf recursion, then the quantile function
+    for what is left in the far tail (the quantile function alone costs minutes on large countries)."""
+    out = np.zeros(len(m))
+    left = np.arange(len(m))
+    for _ in range(rejections):
+        y = rng.poisson(np.clip(rng.gamma(r[left]) * m[left] / r[left], 0, 1e9))
+        out[left] = y
+        left = left[y == 0]
+        if not len(left):
+            return out
+    rr, q = r[left], m[left] / (r[left] + m[left])
+    lp0 = rr * np.log1p(-q)
+    u = rng.random(len(left)) * -np.expm1(lp0)                # uniform on (0, P(Y > 0))
+    pk, k = np.exp(lp0) * rr * q, 1                            # P(Y = 1)
+    u0, act = u.copy(), np.arange(len(left))
+    for k in range(1, steps + 1):
+        hit = u[act] <= pk[act]
+        out[left[act[hit]]] = k
+        act = act[~hit]
+        if not len(act):
+            return out
+        u[act] -= pk[act]
+        pk[act] *= (k + rr[act]) / (k + 1) * q[act]
+    from scipy.stats import nbinom
+    v = nbinom.ppf(np.clip(np.exp(lp0[act]) + u0[act], 0, 1 - 1e-12), rr[act], 1 - q[act])
+    out[left[act]] = np.where(np.isfinite(v), np.maximum(v, 1), 1)
+    return out
 
 
 def crps_ensemble(y, s):
