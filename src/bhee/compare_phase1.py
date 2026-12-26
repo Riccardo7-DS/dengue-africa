@@ -9,10 +9,13 @@ Outbreak week: y above the district's 90th percentile of reported weeks 2013-202
 and no model sees it.
 
 Usage  PYTHONPATH=src python -m bhee.compare_phase1        -> outputs/bhee/phase1_v4/B/{metrics,differences,macro}.csv
+       ... --main attc_raw --extra outputs/bhee/phase3/B --out outputs/bhee/phase3/B/compare_attc_raw   (Phase 3)
+Only countries that the --main model covers enter its comparisons.
 """
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -65,12 +68,15 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--main", default="country_y")
     ap.add_argument("--horizons", type=int, nargs="+", default=[1, 4, 12])
+    ap.add_argument("--extra", type=Path, nargs="*", default=[], help="more folders with rows_h<h>_*.parquet")
+    ap.add_argument("--out", type=Path, default=B)
     a = ap.parse_args()
+    a.out.mkdir(parents=True, exist_ok=True)
     met, dif, mac = [], [], []
     for h in a.horizons:
         thr = thresholds(h)
         parts = [pd.read_parquet(ROOT / f"outputs/bhee/baselines_v2/rows_h{h}.parquet")]
-        parts += [pd.read_parquet(f) for f in sorted(B.glob(f"rows_h{h}_*.parquet"))]
+        parts += [pd.read_parquet(f) for x in (B, *a.extra) for f in sorted(x.glob(f"rows_h{h}_*.parquet"))]
         cols = [*KEY, "model", *ROW, "admin1", "y", "log_score", "crps", "pred", "median", "lo80", "hi80", "lo95", "hi95"]
         d = pd.concat([p[[c for c in cols if c in p]] for p in parts], ignore_index=True)
         d["budget"] = d["budget"].astype(str)
@@ -105,10 +111,10 @@ def main() -> None:
                     mac.append({"horizon": hh, "budget": b, "reference": name, "metric": metric, "countries": len(per),
                                 "macro": p, "lo": lo, "hi": hi, "median": np.median([x["diff"].mean() for x in per.values()]),
                                 "pooled": e["diff"].mean(), "wins": sum(x["diff"].mean() > 0 for x in per.values())})
-    pd.DataFrame(met).to_csv(B / "metrics.csv", index=False)
-    pd.DataFrame(dif).to_csv(B / "differences.csv", index=False)
+    pd.DataFrame(met).to_csv(a.out / "metrics.csv", index=False)
+    pd.DataFrame(dif).to_csv(a.out / "differences.csv", index=False)
     mac = pd.DataFrame(mac)
-    mac.to_csv(B / "macro.csv", index=False)
+    mac.to_csv(a.out / "macro.csv", index=False)
     print(mac[mac["metric"] == "log_score"].round(3).to_string(index=False))
 
 

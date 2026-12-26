@@ -4,6 +4,9 @@
     mu_it = N_i exp(a_c + u_i + beta_c' s_t)                                               endemic
             + exp(k_c + v_i + g_c' s_t) [ w_own O_{i,t-h} + w_nbr S_{i,t-h} (+ w_ly L_it) ]   epidemic
     (w_own, w_nbr, w_ly) = softmax(0, wn_c, wl_c)
+Phase 3 adds, one at a time: we_c' x_it (weather) or wz_c' z_i (static representation) in the endemic exponent, or
+wk_c' x_it in the epidemic one. The slopes are country parameters like the others, so their mean and spread are learned
+from the source countries. wz_c' z_i without a district effect is the environment-conditioned level of the district.
 
 O: own mean cases over the 4 weeks to the origin; S: neighbour incidence x population; L: cases one year earlier.
 The local, spatial and last-year coefficients are lambda = K w_own, phi = K w_nbr, psi = K w_ly with K = exp(k): the
@@ -38,6 +41,9 @@ BLOCKS = {
     "wn": (1, -2.0, 1.0, 1.0),            # neighbour weight, logit against the own weight
     "wl": (1, -2.0, 1.0, 1.0),            # last-year weight, logit against the own weight
     "log_alpha": (1, 0.0, 1.0, 0.7),      # overdispersion
+    "we": (8, 0.0, 0.3, 0.15),            # weather slopes, endemic (per within-country sd)
+    "wk": (8, 0.0, 0.15, 0.1),            # weather slopes, epidemic
+    "wz": (8, 0.0, 0.3, 0.2),             # static slopes, endemic (per sd of a component)
 }
 
 YEAR = {"a": 0.5, "k": 0.2, "log_alpha": 0.5}     # year deviations: half-normal scale of their spread
@@ -53,13 +59,21 @@ class Spec:
     epi_season: bool = False
     last_year: bool = False
     year: bool = False
+    weather_end: bool = False
+    weather_epi: bool = False
+    weather_src: str = "month"            # EE3's monthly terms, or a file of bhee.attention: 9 weeks
+    static: str = ""                      # "", raw, trained or random
     epidemic: bool = True                 # False: endemic part only (strict zero-shot)
 
     def blocks(self) -> list[str]:
         out = ["a", "beta", "log_alpha"]
         if self.epidemic:
             out += ["k", "wn"] + ["g"] * self.epi_season + ["wl"] * self.last_year
-        return out
+        return out + ["we"] * self.weather_end + ["wk"] * self.weather_epi + ["wz"] * bool(self.static)
+
+    @property
+    def weather(self) -> bool:
+        return self.weather_end or self.weather_epi
 
     def year_blocks(self) -> list[str]:
         return [b for b in YEAR if b in self.blocks()] if self.year else []
@@ -80,6 +94,12 @@ SPECS = {
     "country_uvs_y": Spec(epi_season=True, unit_own=True, year=True),
     "country_us_ly_y": Spec(epi_season=True, last_year=True, year=True),
     "endemic_y": Spec(epidemic=False, year=True),
+    **{f"era5_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end="e" in n, weather_epi="k" in n)
+       for n in ("e", "k", "ek")},                                                  # endemic, epidemic, both
+    **{f"{c}_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=f"{c}_{n}")
+       for c in ("att", "attc") for n in ("trained", "random", "raw")},
+    **{f"static_{n}": Spec(unit_intercept=False, epi_season=True, year=True, static=n)
+       for n in ("raw", "trained", "random")},
 }
 
 
@@ -102,11 +122,17 @@ def mean(p: dict, d: dict, spec: Spec):
     eta = p["a"][c, 0] + dev("a") + (p["beta"][c] * d["season"]).sum(-1)
     if spec.unit_intercept:
         eta = eta + p["u"][u]
+    if spec.weather_end:
+        eta = eta + (p["we"][c] * d["x"]).sum(-1)
+    if spec.static:
+        eta = eta + (p["wz"][c] * d["z"][u]).sum(-1)
     mu = jnp.exp(jnp.clip(d["log_pop"] + eta, -30, 30))
     if spec.epidemic:
         k = p["k"][c, 0] + dev("k") + (p["v"][u] if spec.unit_own else 0.0)
         if spec.epi_season:
             k = k + (p["g"][c] * d["season"]).sum(-1)
+        if spec.weather_epi:
+            k = k + (p["wk"][c] * d["x"]).sum(-1)
         en = jnp.exp(p["wn"][c, 0])
         el = jnp.exp(p["wl"][c, 0]) if spec.last_year else 0.0
         mu = mu + jnp.exp(jnp.clip(k, -10, 3)) * (d["own"] + en * d["nbr"] + el * d["ly"]) / (1.0 + en + el)
@@ -125,7 +151,8 @@ def arrays(d: Design) -> dict:
     return {"y": f(d.y), "trunc": f(d.trunc), "log_pop": f(d.log_pop), "own": f(d.own), "nbr": f(d.nbr),
             "ly": f(d.ly), "season": f(d.season), "country": jnp.asarray(d.country), "unit": jnp.asarray(d.unit),
             "unit_country": jnp.asarray(d.unit_country), "n_country": len(d.countries), "n_unit": len(d.units),
-            "cy": jnp.asarray(cy), "n_cy": int(cy.max()) + 1 if len(cy) else 0}
+            "cy": jnp.asarray(cy), "n_cy": int(cy.max()) + 1 if len(cy) else 0,
+            **{k: f(v) for k, v in (("x", d.x), ("z", d.z)) if v is not None}}
 
 
 def year_levels(p: dict, b: str, n: int, prior: dict, fitting: bool) -> None:

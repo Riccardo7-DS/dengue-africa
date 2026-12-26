@@ -141,3 +141,30 @@ def test_neighbour_rates_ignore_districts_without_credible_population():
     W = neighbour_matrix(SimpleNamespace(zones=z, cfg=SimpleNamespace(k_neighbours=10))).toarray()
     assert np.allclose(W.sum(1), 1) and not W[:, 3].any() and not np.diag(W).any()
     assert ((W[:30] > 0).sum(1) == 10).all() and not W[:30, 30:].any() and ((W[30:] > 0).sum(1) == 7).all()
+
+
+def test_static_basis_ignores_other_countries_and_centres():
+    from bhee.covariates import reduce_blocks
+    rng = np.random.default_rng(0)
+    c, b = np.repeat(["BRAZIL", "A"], [200, 40]), [rng.normal(size=(240, 20)), rng.normal(3, 2, (240, 3))]
+    z = reduce_blocks(b, c, "BRAZIL", 5)
+    b2 = [x.copy() for x in b]
+    b2[0][200:] *= 7                                         # another country's inputs must not move Brazil's components
+    assert np.allclose(z[:200], reduce_blocks(b2, c, "BRAZIL", 5)[:200]) and np.allclose(z[:200].mean(0), 0, atol=.02)
+    b[1][5] = np.nan
+    assert (reduce_blocks(b, c, "BRAZIL", 5)[5] == 0).all()
+
+
+def test_weather_slopes_are_recovered():
+    src, _, _ = synthetic(C=2, units=30, weeks=100, seed=3)
+    rng = np.random.default_rng(1)
+    x = rng.normal(size=(len(src), 8))
+    mu = src.population * np.exp(-9.5 + .5 * x[:, 0]) + .5 * np.exp(.3 * x[:, 3]) * src.own
+    src["y"] = rng.poisson(rng.gamma(5, size=len(src)) * mu / 5)
+    from bhee.inference import wide_prior
+    spec = Spec(unit_intercept=False, weather_end=True, weather_epi=True)
+    d = src[src.country == "C0"].reset_index(drop=True)
+    post, _ = fit_svi(build_design(d, x=x[(src.country == "C0").to_numpy()]), spec, wide_prior(spec), steps=1500)
+    we, wk = np.asarray(post["we"])[:, 0], np.asarray(post["wk"])[:, 0]
+    assert we.mean(0)[0] == pytest.approx(.5, abs=.1) and wk.mean(0)[3] == pytest.approx(.3, abs=.1)
+    assert np.abs(we.mean(0)[1:]).max() < .1

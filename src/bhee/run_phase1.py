@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from bhee.covariates import attention, static, weather
 from bhee.data import ROOT, PanelRows, build_design
 from bhee.inference import (fit_nuts, fit_source_country, fit_svi, pool_countries, sample_prior,
                             transfer_prior)
@@ -36,6 +37,14 @@ TARGETS = ("ARGENTINA", "BOLIVIA", "BRAZIL", "COLOMBIA", "MEXICO", "NICARAGUA", 
 NUTS_ROWS = 4000
 MAX_RHAT = 1.05
 KEEP = ["zone", "week", "admin1", "y", "truncated", "log_score", "pred", "median", "crps", "lo80", "hi80", "lo95", "hi95", "pit"]
+
+
+def design(P: PanelRows, d: pd.DataFrame, spec, countries=None, units=None):
+    """Design with the covariates that `spec` uses."""
+    x = None
+    if spec.weather:
+        x = weather(P, d) if spec.weather_src == "month" else attention(spec.weather_src, d)
+    return build_design(d, countries, units, x=x, static=static(spec.static) if spec.static else None)
 
 
 def main() -> None:
@@ -66,7 +75,7 @@ def main() -> None:
         for name in a.models:
             t = time.time()
             for c, g in src.groupby("country"):
-                stage1[name, c], info = fit_source_country(build_design(g.reset_index(drop=True)), SPECS[name], a.steps, a.seed)
+                stage1[name, c], info = fit_source_country(design(P, g.reset_index(drop=True), SPECS[name]), SPECS[name], a.steps, a.seed)
                 if abs(info["loss_change"]) > 0.005:
                     print(f"note: {name} {c} source fit still moving, loss change {info['loss_change']:.1e}", flush=True)
             print(f"[h={a.horizon} {a.period}] {name}: {len(src):,} source rows, {time.time() - t:.0f}s", flush=True)
@@ -80,20 +89,22 @@ def main() -> None:
             continue
         for name in a.models:
             spec, t = SPECS[name], time.time()
+            if (spec.static or spec.weather and spec.weather_src != "month") and target == "BRAZIL":
+                raise SystemExit("Brazil cannot be a target of the embedding models: the encoders and the PCA saw it")
             if a.source == "two_stage":
                 prior, q = pool_countries([v for (m, c), v in stage1.items() if m == name and c != target], spec, a.seed)
                 info = f"pooled, {q['divergences']} divergences, R-hat {q['max_rhat']:.3f}"
             else:
-                post, i = fit_svi(build_design(P.source(a.horizon, target, a.max_units, a.seed, eval_start=t0)), spec,
+                post, i = fit_svi(design(P, P.source(a.horizon, target, a.max_units, a.seed, eval_start=t0), spec), spec,
                                   steps=a.steps, seed=a.seed)
                 prior, info = transfer_prior(post, spec), f"joint, loss change {i['loss_change']:.1e}"
             print(f"[h={a.horizon} {a.period}] {target} {name}: {info}", flush=True)
             for b, (sup, ev) in data.items():
                 units = np.sort(pd.concat([sup["zone"], ev["zone"]]).unique())
-                dev = build_design(ev, [target], units)
+                dev = design(P, ev, spec, [target], units)
                 fi = {}
                 if len(sup):
-                    dsup = build_design(sup, [target], units)
+                    dsup = design(P, sup, spec, [target], units)
                     nuts = len(sup) <= a.nuts_rows
                     fit, kw = (fit_nuts, {}) if nuts else (fit_svi, {"steps": a.target_steps, "n_draws": a.draws})
                     pt, fi = fit(dsup, spec, prior, seed=a.seed, **kw)

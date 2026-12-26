@@ -1,0 +1,135 @@
+"""V15's temporal attention applied to each district's own 9 weeks of ERA5 features.
+
+V15's ERA5 branch: CNN per week -> spatially weighted sum over the 43 x 43 tile -> self-attention over 9 weeks -> mean ->
+linear layer. The extraction (bhee.extract_embeddings) keeps the CNN features per district and week. Here every later step
+is run with V15's weights as if the whole tile looked like the district. That is an approximation: V15 only saw tiles.
+
+Row s of the output uses extraction rows s-8..s, i.e. ERA5 days up to the first day of week s: known when a forecast is
+issued at the end of week s. Kinds: trained; random (untrained encoder and untrained attention); raw (the same weeks of
+the raw district ERA5, 6 variables x 9 weeks). Each is reduced to 8 components whose scaling and PCA are fitted on Brazil,
+2013-2018 only, after subtracting a 2013-2018 mean:
+    att_*   the district's own mean: only the change over time is left (main test of the temporal attention)
+    attc_*  the country's mean: also keeps the differences between districts, which dominate the variance
+
+Usage  PYTHONPATH=src ~/venvs/dengue-torch/bin/python -m bhee.attention --checkpoint model_state_epoch_22.pth
+Output outputs/bhee/cache_v2/{att,attc}_{trained,random,raw}.npz: x [zones, weeks, 8], zone, week
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[2]
+CACHE = ROOT / "outputs/bhee/cache_v2"
+EMB = ROOT / "outputs/bhee/embeddings"
+T, CELLS, K = 9, 43 * 43, 8
+RAW = ("t2m_mean", "t2m_min", "t2m_max", "rh_mean", "tp_sum", "swvl1_mean")
+
+
+def branch(checkpoint: Path | None, seed: int = 0):
+    """V15's ERA5 branch, with the checkpoint's weights or untrained."""
+    import sys
+    import types
+
+    import torch
+    if "models" not in sys.modules:                 # the package's __init__ needs the whole training stack
+        pkg = types.ModuleType("models")
+        pkg.__path__ = [str(ROOT / "src/models")]
+        sys.modules["models"] = pkg
+    from models.transformer import MediumResBranchAttention
+    torch.manual_seed(seed)
+    m = MediumResBranchAttention(in_ch=33, out_dim=128)
+    if checkpoint is not None:
+        s = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        s = s.get("model_state_dict", s)
+        s = {k.split("med_branch.", 1)[1]: v for k, v in s.items() if "med_branch." in k}
+        m.load_state_dict(s, strict=True)
+    return m.eval()
+
+
+def after_cnn(m, f):
+    """[N, T, 128] district features -> [N, 128]: MediumResBranchAttention.forward after its CNN, uniform tile."""
+    n, t, c = f.shape
+    g = f.reshape(n * t, c, 1, 1)
+    g = (g * m.spatial_attn(g)).reshape(n, t, c) * CELLS
+    h = m.pre_norm(g)
+    h = m.post_norm(g + m.temporal_attn(h, h, h, need_weights=False)[0])
+    return m.fc(h.mean(1))
+
+
+def attended(m, x: np.ndarray, chunk: int = 200) -> np.ndarray:
+    """[zones, weeks, 128] -> the same shape, row s from weeks s-8..s; NaN where a week is missing."""
+    import torch
+    out = np.full(x.shape, np.nan, np.float32)
+    with torch.inference_mode():
+        for i in range(0, len(x), chunk):
+            w = np.lib.stride_tricks.sliding_window_view(x[i:i + chunk], T, axis=1).transpose(0, 1, 3, 2)
+            ok = np.isfinite(w).all((2, 3))
+            y = np.full(w.shape[:2] + (x.shape[2],), np.nan, np.float32)
+            if ok.any():
+                y[ok] = np.concatenate([after_cnn(m, b).numpy() for b in torch.from_numpy(w[ok].copy()).split(50000)])
+            out[i:i + chunk, T - 1:] = y
+    return out
+
+
+def raw_windows(zones: np.ndarray, weeks: np.ndarray) -> np.ndarray:
+    """[zones, weeks, 54]: raw ERA5 of the Monday-Sunday weeks s-9..s-1, the days closest to those above."""
+    d = pd.read_parquet(ROOT / "outputs/adapt/era5_units/era5_unit_week.parquet", columns=["zone", "week", *RAW],
+                        filters=[("week", ">=", pd.Timestamp("2012-01-01"))])
+    d["tp_sum"] = np.log1p(d["tp_sum"])
+    aw = pd.date_range(pd.Timestamp(weeks[0]) - pd.Timedelta(weeks=T), weeks[-1], freq="7D")
+    zi, wi = pd.Index(zones).get_indexer(d["zone"]), aw.get_indexer(d["week"])
+    ok = (zi >= 0) & (wi >= 0)
+    a = np.full((len(zones), len(aw), len(RAW)), np.nan, np.float32)
+    a[zi[ok], wi[ok]] = d.loc[ok, list(RAW)].to_numpy(np.float32)
+    return np.concatenate([a[:, j:j + len(weeks)] for j in range(T)], axis=2)
+
+
+def reduce(x: np.ndarray, country: np.ndarray, weeks: np.ndarray, by_district: bool) -> np.ndarray:
+    """Centre by district or country over 2013-2018, then scale and project with statistics of Brazil in 2013-2018."""
+    fit = (weeks >= np.datetime64("2013-01-01")) & (weeks <= np.datetime64("2018-12-31"))
+    x = x.copy()
+    if by_district:
+        x -= np.nanmean(x[:, fit], axis=1, keepdims=True, dtype=np.float64).astype(np.float32)
+    for c in () if by_district else np.unique(country):
+        x[country == c] -= np.nanmean(x[country == c][:, fit], axis=(0, 1), dtype=np.float64).astype(np.float32)
+    b = x[country == "BRAZIL"][:, fit].reshape(-1, x.shape[2])
+    b = b[np.isfinite(b).all(1)]
+    sd = b.std(0, dtype=np.float64)
+    keep = sd > 1e-6 * sd.max()
+    b = b[:, keep] / sd[keep]
+    val, V = np.linalg.eigh(b.T.astype(np.float64) @ b / len(b))
+    V, val = V[:, ::-1][:, :K], val[::-1]
+    print(f"   {keep.sum()} channels, {K} components hold {val[:K].sum() / val.sum():.0%} of the variance", flush=True)
+    z = (x[..., keep] / sd[keep].astype(np.float32)) @ (V / np.sqrt(val[:K])).astype(np.float32)
+    return np.clip(z, -4, 4)
+
+
+def main() -> None:
+    import sys
+    sys.path.insert(0, str(ROOT / "scripts" / "adapt"))
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--checkpoint", type=Path, required=True)
+    ap.add_argument("--zones", type=Path, default=CACHE / "zones.parquet", help="zone and country of every district")
+    a = ap.parse_args()
+    lab = pd.read_parquet(a.zones).set_index("zone")["country"]
+    for kind in ("trained", "random", "raw"):
+        z = np.load(EMB / f"s1_br_199950_{'random' if kind == 'random' else 'trained'}/era5.npz")
+        keep = np.isin(z["zone"], lab.index)
+        zones, weeks = z["zone"][keep], z["week"].astype("datetime64[D]")
+        country = lab.reindex(zones).to_numpy(str)
+        if kind == "raw":
+            x = raw_windows(zones, weeks)
+        else:
+            x = attended(branch(a.checkpoint if kind == "trained" else None), z["mean"][keep])
+        for name in ("att", "attc"):
+            r = reduce(x, country, weeks, name == "att")
+            np.savez(CACHE / f"{name}_{kind}.npz", x=r.astype(np.float32), zone=zones, week=weeks)
+            print(name, kind, r.shape, f"finite {np.isfinite(r[:, T:]).mean():.4f}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -70,12 +70,15 @@ class Design:
     units: np.ndarray            # zone codes
     unit_country: np.ndarray     # country index per unit
     week: np.ndarray
+    x: np.ndarray | None = None  # [n, 8] weather (bhee.covariates.weather)
+    z: np.ndarray | None = None  # [units, 8] static representation (bhee.covariates.static)
 
     def __len__(self) -> int:
         return len(self.y)
 
 
-def build_design(d: pd.DataFrame, countries: list[str] | None = None, units: np.ndarray | None = None) -> Design:
+def build_design(d: pd.DataFrame, countries: list[str] | None = None, units: np.ndarray | None = None,
+                 x: np.ndarray | None = None, static: pd.DataFrame | None = None) -> Design:
     """`units` fixes the unit index (e.g. evaluation rows of units absent from the support)."""
     countries = sorted(d["country"].unique()) if countries is None else countries
     units = np.sort(d["zone"].unique()) if units is None else np.asarray(units)
@@ -89,7 +92,8 @@ def build_design(d: pd.DataFrame, countries: list[str] | None = None, units: np.
         own=np.expm1(d["own_log"].to_numpy(float)), nbr=np.expm1(d["nbr_log"].to_numpy(float)) * pop / 1e5,
         ly=np.expm1(d["ly_log"].to_numpy(float)), season=d[list(SEASON)].to_numpy(float),
         country=ci.get_indexer(d["country"]), unit=ui.get_indexer(d["zone"]), countries=list(countries), units=units,
-        unit_country=np.where(uc.isna(), 0, ci.get_indexer(uc.fillna(countries[0]))), week=d["week"].to_numpy())
+        unit_country=np.where(uc.isna(), 0, ci.get_indexer(uc.fillna(countries[0]))), week=d["week"].to_numpy(), x=x,
+        z=None if static is None else static.reindex(units).fillna(0.0).to_numpy())
     if (out.country < 0).any() or (out.unit < 0).any():
         raise ValueError("rows outside the country or unit index")
     return out
