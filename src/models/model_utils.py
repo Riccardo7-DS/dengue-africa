@@ -1422,7 +1422,8 @@ class LandCoverData:
     Falls back to the nearest available year when exact year is missing.
     """
 
-    def __init__(self, root, target_size: tuple = (102, 102), north_up: bool = False):
+    def __init__(self, root: str | Path, target_size: tuple[int, int] = (102, 102),
+                 north_up: bool = False, causal_years: bool = False):
         import re
 
         self.root = Path(root)
@@ -1432,6 +1433,11 @@ class LandCoverData:
         # land cover was upside down within each patch relative to VIIRS, ERA5 and population.
         # north_up=True (training.py --lc_north_up) returns it north-up like the other inputs.
         self.north_up = north_up
+        # causal_years (2026-12-21, training.py --lc_lag_years > 0): a requested year maps to the latest
+        # available year AT OR BEFORE it, never to a later year; before the first file, the first file is
+        # used (logged once). Default False keeps the nearest-year rule of all earlier runs.
+        self.causal_years = causal_years
+        self._warned_early = False
 
         self._index: dict = {}
         year_re = re.compile(r"(20\d{2})")
@@ -1452,6 +1458,16 @@ class LandCoverData:
     def _nearest_year(self, year: int) -> int:
         return min(self._years, key=lambda y: abs(y - year))
 
+    def _year_at_or_before(self, year: int) -> int:
+        earlier = [y for y in self._years if y <= year]
+        if earlier:
+            return earlier[-1]
+        if not self._warned_early:
+            logger.warning(f"LandCoverData: no file at or before {year}; using {self._years[0]} "
+                           f"(first available) for such years")
+            self._warned_early = True
+        return self._years[0]
+
     def __getitem__(self, query) -> dict:
         """
         query: (x_slice, y_slice, year_or_timestamp)
@@ -1464,7 +1480,7 @@ class LandCoverData:
 
         x_slice, y_slice, year_ref = query
         year = int(pd.Timestamp(year_ref).year) if not isinstance(year_ref, int) else year_ref
-        year = self._nearest_year(year)
+        year = self._year_at_or_before(year) if self.causal_years else self._nearest_year(year)
         fpath = self._index[year]
 
         H, W = self.target_size
@@ -2314,9 +2330,18 @@ class DengueDataset(torch.utils.data.Dataset):
         population=None,
         suitability=None,
         static_1km=None,
-        zero_viirs=False):
+        zero_viirs=False,
+        viirs_lag_months: int = 0,
+        lc_lag_years: int = 0):
 
         self.zero_viirs = zero_viirs
+        # Input lags (2026-12-21). With the defaults (0) the inputs are those of every earlier run: VIIRS
+        # composite of the target week's month (which includes days after the week) and land cover of
+        # the target year. viirs_lag_months = 1 reads the previous month's composite and lc_lag_years = 1
+        # the previous year's land cover, so no input postdates the start of the target week. The lags are
+        # applied in __getitem__ only; time_pairs (hashed into the patch-validity cache) are unchanged.
+        self.viirs_lag_months = int(viirs_lag_months)
+        self.lc_lag_years = int(lc_lag_years)
         self.viirs = viirs
         self.era5 = era5
         self.static = static
@@ -2720,10 +2745,8 @@ class DengueDataset(torch.utils.data.Dataset):
         timings = {}
 
         static_query = (x_slice, y_slice)
-        query_viirs = (x_slice, y_slice, slice(
-            pd.Timestamp(t_viirs).to_period("M").to_timestamp(),
-            pd.Timestamp(t_viirs).to_period("M").to_timestamp()
-        ))
+        viirs_month = (pd.Timestamp(t_viirs).to_period("M") - self.viirs_lag_months).to_timestamp()
+        query_viirs = (x_slice, y_slice, slice(viirs_month, viirs_month))
         query_current = (x_slice, y_slice, slice(t_week, t_week))
         query_previous_n_days = (x_slice, y_slice, slice(
             pd.Timestamp(t_week) - pd.Timedelta(days=self.era5.T_max * 7 + self.era5.T_offset),
@@ -2761,7 +2784,7 @@ class DengueDataset(torch.utils.data.Dataset):
 
             x_lc = None
             if self.land_cover is not None:
-                query_lc = (x_slice, y_slice, t_week)
+                query_lc = (x_slice, y_slice, int(pd.Timestamp(t_week).year) - self.lc_lag_years)
                 x_lc = self._pad_to_size(
                     self.land_cover[query_lc]["image"].float(), *self.patch_size_static
                 )   # [1, H, W] float class IDs

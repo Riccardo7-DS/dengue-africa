@@ -1488,6 +1488,9 @@ def main(config: dict | None = None):
     if config:
         default_config.update(config)
     cfg = default_config
+    # Input lags (0 = behaviour of all runs before 2026-12-21); parsed once, used below
+    viirs_lag_months = int(cfg.get("viirs_lag_months") or 0)
+    lc_lag_years = int(cfg.get("lc_lag_years") or 0)
 
     from torch.utils.data.distributed import DistributedSampler
 
@@ -1866,7 +1869,8 @@ def main(config: dict | None = None):
         lc_path = cfg.get("lc_data_path")
         if not lc_path:
             raise ValueError("--lc_data_path is required when --add_lc is set")
-        land_cover = LandCoverData(lc_path, north_up=bool(cfg.get("lc_north_up", False)))
+        land_cover = LandCoverData(lc_path, north_up=bool(cfg.get("lc_north_up", False)),
+                                   causal_years=lc_lag_years > 0)
         if rank == 0:
             logger.info(f"LandCoverData loaded from {lc_path}")
 
@@ -2012,6 +2016,8 @@ def main(config: dict | None = None):
         population=population,
         suitability=suitability,
         zero_viirs=cfg.get("zero_viirs", False),
+        viirs_lag_months=viirs_lag_months,
+        lc_lag_years=lc_lag_years,
     )
 
     if is_ddp and rank == 0:
@@ -2019,6 +2025,7 @@ def main(config: dict | None = None):
 
     if rank == 0:
         logger.info(f"Full dataset size: {len(full_dataset)}")
+        logger.info(f"Input lags: VIIRS {viirs_lag_months} month(s), land cover {lc_lag_years} year(s)")
 
     train_end = cfg.get("train_end")
     val_end   = cfg.get("val_end")
@@ -2778,6 +2785,12 @@ def parse_args():
     parser.add_argument("--drop_truncated_until", type=str, default=None,
                         help="Remove positive-only (zero-truncated) labels up to this date, i.e. train and "
                              "validate on complete weekly panels only. Ignored with --test_only.")
+    parser.add_argument("--viirs_lag_months", type=int, default=0,
+                        help="Read the VIIRS composite this many months before the target week's month. 1 = no "
+                             "VIIRS input postdates the target week (2026-12-21); 0 = all earlier runs.")
+    parser.add_argument("--lc_lag_years", type=int, default=0,
+                        help="Read land cover of this many years before the target year (latest file at or "
+                             "before it). 1 = causal (2026-12-21); 0 = nearest year, as all earlier runs.")
     parser.add_argument("--lc_north_up", action="store_true",
                         help="Land cover north-up like the other inputs. Runs before 2026-12-16 had it flipped "
                              "upside down within each patch; leave off when scoring their checkpoints.")
@@ -2946,6 +2959,8 @@ if __name__ == "__main__":
         "bbox": args.bbox,
         "era5_path": args.era5_path,
         "lc_north_up": args.lc_north_up,
+        "viirs_lag_months": args.viirs_lag_months,
+        "lc_lag_years": args.lc_lag_years,
         "viirs_path": args.viirs_path,
         "drop_truncated_until": args.drop_truncated_until,
         "risk_prior_weight": args.risk_prior_weight,
