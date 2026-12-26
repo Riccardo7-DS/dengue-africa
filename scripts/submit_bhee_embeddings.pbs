@@ -1,0 +1,80 @@
+#!/bin/bash
+#PBS -N bhee_emb
+#PBS -q gpu4_std
+#PBS -P hpc-prj-1001
+#PBS -l select=1:ncpus=24:ngpus=1:mem=200gb
+#PBS -l walltime=12:00:00
+#PBS -j oe
+#PBS -o /lustre/projects/1001/rdercole/dengue-africa/pbs_bhee_embeddings.log
+
+# DISTRICT EMBEDDINGS FROM FROZEN V15 ENCODERS (src/bhee/extract_embeddings.py). Inference only: no training, no
+# file of an earlier run is written. Flags are those of submit_v15_s1_br_panama_weekly.pbs, so the default is for the
+# S1 checkpoints (Brazil labels only: 199950, 199954, 199958).
+#   qsub -v TRAIN_JOB=199950 scripts/submit_bhee_embeddings.pbs                       trained encoder
+#   qsub -v TRAIN_JOB=199950,VARIANT=random scripts/submit_bhee_embeddings.pbs        random encoder (control)
+#   qsub -v TRAIN_JOB=199950,VARIANT=noloc scripts/submit_bhee_embeddings.pbs         ERA5 without latitude/longitude
+#   qsub -v TRAIN_JOB=199950,MAX_TILES=2 -l walltime=01:00:00 scripts/submit_bhee_embeddings.pbs    quick first try
+# Before anything is extracted the job re-scores 48 samples and compares them with the existing weekly dump of the
+# same checkpoint; it stops if they differ (wrong checkpoint, ERA5 variable order, normalisation).
+# Output: outputs/bhee/embeddings/s1_br_<job>_<variant>/{era5,viirs,lc,static_*,terrain,access,raw_*}.npz, meta.json
+module load PrgEnv-nvidia
+export HF_HOME=/lustre/projects/1001/rdercole/dengue-africa/.cache/huggingface
+export HF_HUB_OFFLINE=1
+ROOT=/lustre/projects/1001/rdercole/dengue-africa
+cd $ROOT
+VARIANT=${VARIANT:-trained}
+RUN=$(ls -d $ROOT/checkpoints/run_*_${TRAIN_JOB} | head -1)
+EP=$(grep -o 'Saving model trained with [0-9]* epochs' $RUN/logs/training.log | tail -1 | grep -o '[0-9]\+')
+[ -n "$EP" ] || { echo 'no best epoch found'; exit 1; }
+case $VARIANT in
+    trained) EXTRA="" ;;
+    random)  EXTRA="--encoder random" ;;
+    noloc)   EXTRA="--zero_location" ;;
+    *) echo "unknown VARIANT $VARIANT"; exit 1 ;;
+esac
+OUT=$ROOT/outputs/bhee/embeddings/s1_br_${TRAIN_JOB}_${VARIANT}${MAX_TILES:+_try}
+mkdir -p $OUT
+echo "Extracting $RUN epoch $EP, $VARIANT -> $OUT"
+PYTHONPATH=$ROOT/src \
+uv run --no-sync python -m bhee.extract_embeddings \
+    --bhee_out $OUT $EXTRA --max_tiles ${MAX_TILES:-0} \
+    --check_dump $ROOT/outputs/v15_weekly/s1_br_${TRAIN_JOB}/test_predictions_weekly.parquet \
+    --model transformer \
+    --batch_size 8 \
+    --num_epochs 100 \
+    --num_workers 2 \
+    --learning_rate 1e-4 \
+    --weight_decay 1e-4 \
+    --max_grad_norm 1.0 \
+    --min_epochs_before_early_stop 25 \
+    --patience 15 \
+    --loss_fn negbin \
+    --risk_prior_weight 0.1 \
+    --suppression_weight 5.0 \
+    --suppression_gamma 2.0 \
+    --grad_accum_steps 1 \
+    --cleanup_every 100 \
+    --med_in_ch 33 \
+    --disable_suitability \
+    --admin_path /lustre/projects/1001/rdercole/dengue-africa/data/dengue_cases_v4 \
+    --add_lc \
+    --lc_data_path /lustre/projects/1001/rdercole/dengue-africa/data/land_cover_latam_ext \
+    --lc_north_up \
+    --era5_path /lustre/projects/1001/rdercole/dengue-africa/data/ERA5/Latin_america_ext \
+    --viirs_path /lustre/projects/1001/rdercole/dengue-africa/data/modis/VIIRS_nightlight,/lustre/projects/1001/rdercole/dengue-africa/data/modis/VIIRS_nightlight_north,/lustre/projects/1001/rdercole/dengue-africa/data/modis/VIIRS_nightlight_west \
+    --start_date 2012-01-01 \
+    --end_date 2024-12-31 \
+    --train_end 2018-12-31 \
+    --val_end 2020-03-02 \
+    --swin_model swin_tiny_patch4_window7_224.ms_in1k \
+    --titok_backbone vit_base_patch16_224.mae \
+    --titok_num_latent_tokens 32 \
+    --gpw_path /lustre/projects/1001/rdercole/dengue-africa/data/GPWv4_latam_ext \
+    --coverage_gpw_file /lustre/projects/1001/rdercole/dengue-africa/data/GPWv4_latam_ext/GPWv4_latam_ext_2020.nc \
+    --normalize_static \
+    --use_gpw_static \
+    --label_cells 102 \
+    --bbox=-55,-118.5,33,-34.277344 \
+    --truncated_countries ARGENTINA,COLOMBIA,PERU,PARAGUAY \
+    --truncated_from BRAZIL:2022-01-01,ECUADOR:2014-01-01,MEXICO:2014-01-01 \
+    --checkpoint $EP --checkpoint_run $RUN --patch_selection coverage --coverage_threshold 0.05 --holdout_train_countries "BRAZIL"

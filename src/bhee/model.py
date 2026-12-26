@@ -1,0 +1,210 @@
+"""NumPyro model: Bayesian hierarchical endemic-epidemic regression (BH-EE).
+
+    y_it ~ NB2(mu_it, alpha_c), zero-truncated on positive-only rows
+    mu_it = N_i exp(a_c + u_i + beta_c' s_t)                                               endemic
+            + exp(k_c + v_i + g_c' s_t) [ w_own O_{i,t-h} + w_nbr S_{i,t-h} (+ w_ly L_it) ]   epidemic
+    (w_own, w_nbr, w_ly) = softmax(0, wn_c, wl_c)
+
+O: own mean cases over the 4 weeks to the origin; S: neighbour incidence x population; L: cases one year earlier.
+The local, spatial and last-year coefficients are lambda = K w_own, phi = K w_nbr, psi = K w_ly with K = exp(k): the
+total K alone decides the stability of the recursion (the neighbour weights sum to 1), and a coefficient near 0 is a
+bounded weight, not a log coefficient drifting to -inf, so the spread between countries stays transferable.
+Country parameters are drawn from global normals; u_i and v_i are district effects. Random effects are non-centred.
+With Spec.year, a_c, k_c and log alpha_c each get a country-by-calendar-year deviation whose spread is learned from the
+source countries and frozen for the target. Weeks of one season are not independent evidence on a country: without this
+level a few quiet months fix a_c and alpha_c far too tightly. Forecast years get new draws of the deviation.
+Parameter uncertainty is carried by the posterior; overdispersion by alpha. Intercepts are not reporting rates.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import numpyro
+import numpyro.distributions as dist
+from jax.scipy.special import gammaln
+
+from bhee.data import Design
+
+# Country-level blocks: name -> (dimension, prior mean, prior sd of the global mean, half-normal scale of the spread)
+BLOCKS = {
+    "a": (1, -12.0, 3.0, 1.5),            # log weekly reported incidence per person
+    "beta": (4, 0.0, 1.0, 0.5),           # seasonal harmonics of the endemic part
+    "k": (1, -0.3, 0.5, 0.3),             # log total epidemic coefficient
+    "g": (4, 0.0, 0.5, 0.3),              # seasonal harmonics of the epidemic part
+    "wn": (1, -2.0, 1.0, 1.0),            # neighbour weight, logit against the own weight
+    "wl": (1, -2.0, 1.0, 1.0),            # last-year weight, logit against the own weight
+    "log_alpha": (1, 0.0, 1.0, 0.7),      # overdispersion
+}
+
+YEAR = {"a": 0.5, "k": 0.2, "log_alpha": 0.5}     # year deviations: half-normal scale of their spread
+
+
+@dataclass(frozen=True)
+class Spec:
+    """Which levels are active. country=False is complete pooling."""
+
+    country: bool = True
+    unit_intercept: bool = True
+    unit_own: bool = False
+    epi_season: bool = False
+    last_year: bool = False
+    year: bool = False
+    epidemic: bool = True                 # False: endemic part only (strict zero-shot)
+
+    def blocks(self) -> list[str]:
+        out = ["a", "beta", "log_alpha"]
+        if self.epidemic:
+            out += ["k", "wn"] + ["g"] * self.epi_season + ["wl"] * self.last_year
+        return out
+
+    def year_blocks(self) -> list[str]:
+        return [b for b in YEAR if b in self.blocks()] if self.year else []
+
+
+SPECS = {
+    "pooled": Spec(country=False, unit_intercept=False),
+    "country": Spec(unit_intercept=False),
+    "country_u": Spec(),
+    "country_us": Spec(epi_season=True),
+    "country_uvs": Spec(epi_season=True, unit_own=True),
+    "country_s_ly": Spec(epi_season=True, unit_intercept=False, last_year=True),   # EE2's terms
+    "country_us_ly": Spec(epi_season=True, last_year=True),
+    "endemic": Spec(epidemic=False),
+    "country_y": Spec(unit_intercept=False, epi_season=True, year=True),
+    "country_u_y": Spec(year=True),
+    "country_us_y": Spec(epi_season=True, year=True),
+    "country_uvs_y": Spec(epi_season=True, unit_own=True, year=True),
+    "country_us_ly_y": Spec(epi_season=True, last_year=True, year=True),
+    "endemic_y": Spec(epidemic=False, year=True),
+}
+
+
+def nb2_loglik(y, mu, log_alpha, trunc):
+    """Row log-likelihood of NB2 (variance mu + alpha mu^2), zero-truncated where trunc = 1."""
+    log_alpha = jnp.clip(log_alpha, -8.0, 4.0)
+    a = jnp.exp(log_alpha)
+    r = 1.0 / a
+    mu = jnp.maximum(mu, 1e-10)
+    l1 = jnp.log1p(a * mu)
+    ll = gammaln(y + r) - gammaln(r) - gammaln(y + 1) - r * l1 + y * (log_alpha + jnp.log(mu) - l1)
+    log_p0 = jnp.minimum(-r * l1, -1e-7)
+    return ll - trunc * jnp.log(-jnp.expm1(log_p0))
+
+
+def mean(p: dict, d: dict, spec: Spec):
+    """mu per row. p: country parameters [C, dim] and unit effects [U]; d: design arrays."""
+    c, u = d["country"], d["unit"]
+    dev = lambda b: p[f"y_{b}"][d["cy"]] if b in spec.year_blocks() else 0.0
+    eta = p["a"][c, 0] + dev("a") + (p["beta"][c] * d["season"]).sum(-1)
+    if spec.unit_intercept:
+        eta = eta + p["u"][u]
+    mu = jnp.exp(jnp.clip(d["log_pop"] + eta, -30, 30))
+    if spec.epidemic:
+        k = p["k"][c, 0] + dev("k") + (p["v"][u] if spec.unit_own else 0.0)
+        if spec.epi_season:
+            k = k + (p["g"][c] * d["season"]).sum(-1)
+        en = jnp.exp(p["wn"][c, 0])
+        el = jnp.exp(p["wl"][c, 0]) if spec.last_year else 0.0
+        mu = mu + jnp.exp(jnp.clip(k, -10, 3)) * (d["own"] + en * d["nbr"] + el * d["ly"]) / (1.0 + en + el)
+    return mu
+
+
+def log_alpha(p: dict, d: dict, spec: Spec):
+    la = p["log_alpha"][d["country"], 0]
+    return la + p["y_log_alpha"][d["cy"]] if spec.year else la
+
+
+def arrays(d: Design) -> dict:
+    f = lambda x: jnp.asarray(x, jnp.float32)
+    key = d.country * 10000 + d.week.astype("datetime64[Y]").astype(int) + 1970
+    cy = np.unique(key, return_inverse=True)[1]
+    return {"y": f(d.y), "trunc": f(d.trunc), "log_pop": f(d.log_pop), "own": f(d.own), "nbr": f(d.nbr),
+            "ly": f(d.ly), "season": f(d.season), "country": jnp.asarray(d.country), "unit": jnp.asarray(d.unit),
+            "unit_country": jnp.asarray(d.unit_country), "n_country": len(d.countries), "n_unit": len(d.units),
+            "cy": jnp.asarray(cy), "n_cy": int(cy.max()) + 1 if len(cy) else 0}
+
+
+def year_levels(p: dict, b: str, n: int, prior: dict, fitting: bool) -> None:
+    """Block b of a single target country with year deviations: level c ~ N(m, s^2), years e_j ~ N(c, t^2).
+
+    The data only see the e_j. They are sampled from their marginal prior N(m, s^2 11' + t^2 I) and the level is
+    drawn afterwards from its exact normal conditional given them. (Sampling c and e_j - c separately leaves a nearly
+    flat ridge in short records, on which variational fits understate the uncertainty of c by about half.)"""
+    m, s, t = prior[f"{b}_mean"][0], prior[f"{b}_sd"][0], jnp.asarray(prior[f"ysd_{b}"])
+    e = None
+    if n:
+        L = jnp.linalg.cholesky(s ** 2 + (t ** 2 + 1e-8) * jnp.eye(n))
+        e = m + L @ numpyro.sample(f"y_{b}_z", dist.Normal(0, 1).expand([n]).to_event(1))
+    if fitting:
+        p[b], p[f"y_{b}"] = jnp.zeros((1, 1)), e
+        return
+    v = 1 / (1 / s ** 2 + n / (t ** 2 + 1e-8))
+    c = m if e is None else v * (m / s ** 2 + e.sum() / (t ** 2 + 1e-8))
+    p[b] = (c + jnp.sqrt(v) * numpyro.sample(f"{b}_z", dist.Normal(0, 1))).reshape(1, 1)
+    numpyro.deterministic(f"ysd_{b}", t)
+
+
+def bhee(d: dict, spec: Spec, prior: dict | None = None):
+    """prior=None: joint model of the source countries. Otherwise `prior` maps "<block>_mean", "<block>_sd",
+    "tau_log_mean", "tau_log_sd", "omega" to frozen values from the sources, and only the target country's
+    parameters and unit effects are free."""
+    C, U = d["n_country"], d["n_unit"]
+    fitting = d["y"].shape[0] > 0
+    p = {}
+    for b in spec.blocks():
+        dim, m0, s0, hs = BLOCKS[b]
+        if prior is not None and b in spec.year_blocks():
+            year_levels(p, b, d["n_cy"], prior, fitting)
+            continue
+        if prior is not None:
+            z = numpyro.sample(f"{b}_z", dist.Normal(0, 1).expand([C, dim]).to_event(2))
+            p[b] = prior[f"{b}_mean"] + prior[f"{b}_sd"] * z
+            continue
+        g = numpyro.sample(f"{b}_mean", dist.Normal(m0, s0).expand([dim]).to_event(1))
+        if spec.country:
+            sd = numpyro.sample(f"{b}_sd", dist.HalfNormal(hs).expand([dim]).to_event(1))
+            z = numpyro.sample(f"{b}_z", dist.Normal(0, 1).expand([C, dim]).to_event(2))
+            p[b] = g + sd * z
+        else:
+            p[b] = jnp.broadcast_to(g, (C, dim))
+    if spec.unit_intercept:
+        if prior is None:
+            m = numpyro.sample("tau_log_mean", dist.Normal(0.0, 0.7))
+            s = numpyro.sample("tau_log_sd", dist.HalfNormal(0.5))
+        else:
+            m, s = prior["tau_log_mean"], prior["tau_log_sd"]
+        tz = numpyro.sample("tau_z", dist.Normal(0, 1).expand([C]).to_event(1))
+        p["tau"] = numpyro.deterministic("tau", jnp.exp(m + s * tz))
+        p["u"] = p["tau"][d["unit_country"]] * numpyro.sample("u_z", dist.Normal(0, 1).expand([U]).to_event(1))
+    if spec.unit_own:
+        om = numpyro.sample("omega", dist.HalfNormal(0.3)) if prior is None else prior["omega"]
+        p["v"] = om * numpyro.sample("v_z", dist.Normal(0, 1).expand([U]).to_event(1))
+    for b in spec.year_blocks():
+        if prior is not None:
+            break
+        s = numpyro.sample(f"ysd_{b}", dist.HalfNormal(YEAR[b]))
+        if fitting:
+            p[f"y_{b}"] = s * numpyro.sample(f"y_{b}_z", dist.Normal(0, 1).expand([d["n_cy"]]).to_event(1))
+    for k, v in p.items():
+        if k != "tau":
+            numpyro.deterministic(k, v)
+    if fitting:
+        mu = mean(p, d, spec)
+        numpyro.factor("ll", nb2_loglik(d["y"], mu, log_alpha(p, d, spec), d["trunc"]).sum())
+
+
+def draws_mu(samples: dict, d: dict, spec: Spec, batch: int = 50, seed: int = 0):
+    """(mu, log_alpha) per posterior draw and row: arrays [S, n]. Rows are forecasts for years outside the fit, so
+    year deviations are drawn anew from their spread."""
+    keys = [k for k in (*spec.blocks(), "u", "v") if k in samples]
+    for b, r in zip(spec.year_blocks(), jax.random.split(jax.random.PRNGKey(seed), 3)):
+        s = jnp.asarray(samples[f"ysd_{b}"]).reshape(-1, 1)
+        samples = {**samples, f"y_{b}": s * jax.random.normal(r, (s.shape[0], d["n_cy"]))}
+        keys.append(f"y_{b}")
+    fn = jax.jit(jax.vmap(lambda p: (mean(p, d, spec), log_alpha(p, d, spec))))
+    s = samples["a"].shape[0]
+    out = [fn({k: samples[k][i:i + batch] for k in keys}) for i in range(0, s, batch)]
+    return jnp.concatenate([o[0] for o in out]), jnp.concatenate([o[1] for o in out])

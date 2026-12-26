@@ -1,0 +1,102 @@
+"""BH-EE: likelihood, design, sampling and scoring checks on synthetic data."""
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+pytest.importorskip("numpyro")
+from scipy.stats import nbinom  # noqa: E402
+
+from bhee.data import Design, build_design  # noqa: E402
+from bhee.inference import fit_svi, sample_prior, transfer_prior  # noqa: E402
+from bhee.model import Spec, arrays, draws_mu, nb2_loglik  # noqa: E402
+from bhee.scoring import crps_ensemble, nb_logpmf, sample_y, score_rows  # noqa: E402
+
+
+def test_nb2_matches_scipy_and_truncates():
+    y, mu, la = np.array([0., 1, 7, 300]), np.array([.2, 3., 5., 250.]), np.log(np.array([.5, 1.5, 2., .1]))
+    r = np.exp(-la)
+    ref = nbinom.logpmf(y, r, r / (r + mu))
+    assert np.allclose(nb_logpmf(y, mu, la, np.zeros(4)), ref, atol=1e-9)
+    assert np.allclose(np.asarray(nb2_loglik(y, mu, la, np.zeros(4))), ref, atol=2e-3)
+    k = np.arange(1, 4000)
+    assert np.exp(nb_logpmf(k, 3.0, 0.4, 1.0)).sum() == pytest.approx(1, abs=1e-6)
+
+
+def test_sample_y_moments_and_truncation():
+    rng = np.random.default_rng(0)
+    y = sample_y(np.full((200000, 1), 4.0), np.log(np.array([[.5]])), np.zeros(1), rng)
+    assert y.mean() == pytest.approx(4, rel=.02) and y.var() == pytest.approx(4 + .5 * 16, rel=.05)
+    z = sample_y(np.full((200000, 1), .5), np.log(np.array([[1.]])), np.ones(1), rng)
+    assert z.min() >= 1 and z.mean() == pytest.approx(.5 / (1 - 1 / 1.5), rel=.02)
+
+
+def test_crps_point_mass():
+    assert np.allclose(crps_ensemble(np.array([3.]), np.full((10, 1), 5.)), 2)
+
+
+def synthetic(C=6, units=12, weeks=80, seed=0):
+    rng = np.random.default_rng(seed)
+    a, lam = rng.normal(-11, .6, C), rng.normal(np.log(.6), .15, C)
+    rows = []
+    for c in range(C):
+        for i in range(units):
+            u, pop, y4 = rng.normal(0, .7), np.exp(rng.normal(11.5, .6)), [1.] * 4
+            for t in range(weeks):
+                w = 2 * np.pi * t / 52
+                s = np.array([np.sin(w), np.cos(w), np.sin(2 * w), np.cos(2 * w)])
+                own = np.mean(y4[-4:])
+                mu = pop * np.exp(a[c] + u + .5 * s[0]) + np.exp(lam[c]) * own
+                y = rng.poisson(rng.gamma(2.5) * mu / 2.5)
+                y4.append(y)
+                rows.append((f"C{c}", c * 100 + i, c, y, pop, own, *s, pd.Timestamp("2015-01-05") + pd.Timedelta(weeks=t)))
+    d = pd.DataFrame(rows, columns=["country", "zone", "admin1", "y", "population", "own", "s1", "c1", "s2", "c2", "week"])
+    return d.assign(own_log=np.log1p(d.own), nbr_log=0., ly_log=0., truncated=False), a, lam
+
+
+def test_recovers_parameters_and_transfers():
+    d, a, lam = synthetic()
+    src, tgt = d[d.country != "C5"].reset_index(drop=True), d[d.country == "C5"].reset_index(drop=True)
+    spec = Spec()
+    post, info = fit_svi(build_design(src), spec, steps=1500)
+    assert abs(info["loss_change"]) < .01
+    assert np.corrcoef(np.asarray(post["a"]).mean(0)[:, 0], a[:5])[0, 1] > .8
+    own = np.exp(np.asarray(post["k"])) / (1 + np.exp(np.asarray(post["wn"])))
+    assert np.allclose(own.mean(0)[:, 0], np.exp(lam[:5]), atol=.2)
+    prior = transfer_prior(post, spec)
+    sup, ev = tgt[tgt.week < "2015-07-01"], tgt[tgt.week >= "2015-07-01"]
+    units = np.sort(tgt.zone.unique())
+    ds, de = build_design(sup, ["C5"], units), build_design(ev, ["C5"], units)
+    zero = sample_prior(de, spec, prior)
+    few, _ = fit_svi(ds, spec, prior, steps=1000)
+    s0 = score_rows(ev, *draws_mu(zero, arrays(de), spec)).log_score.mean()
+    s1 = score_rows(ev, *draws_mu(few, arrays(de), spec)).log_score.mean()
+    assert s1 > s0
+
+
+def test_target_without_rows_keeps_unit_index():
+    d, _, _ = synthetic(C=1, units=3, weeks=5)
+    out = build_design(d[d.zone < 2], ["C0"], np.array([0, 1, 2]))
+    assert isinstance(out, Design) and len(out.units) == 3 and out.unit.max() == 1
+
+
+def test_year_level_widens_what_one_short_season_can_say():
+    d, _, _ = synthetic(weeks=208)                              # four years without year-to-year shocks added below
+    rng = np.random.default_rng(1)
+    shock = {(c, y): np.exp(rng.normal(0, .8)) for c in d.country.unique() for y in range(2014, 2021)}
+    d["y"] = rng.poisson(d.y * [shock[k] for k in zip(d.country, d.week.dt.year)])
+    d["own_log"] = 0.                                           # endemic part only
+    src = d[d.country != "C5"].reset_index(drop=True)
+    sup = d[(d.country == "C5") & (d.week < "2015-04-01")].reset_index(drop=True)
+    sd = {}
+    for year in (False, True):
+        spec = Spec(epidemic=False, year=year)
+        post, _ = fit_svi(build_design(src), spec, steps=1500)
+        prior = transfer_prior(post, spec)
+        few, _ = fit_svi(build_design(sup, ["C5"]), spec, prior, steps=1500)
+        sd[year] = np.asarray(few["a"]).std()
+    assert .5 < prior["ysd_a"] < 1.2
+    assert sd[True] > 2 * sd[False] and sd[True] > .3
