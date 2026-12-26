@@ -99,7 +99,10 @@ SPECS = {
     **{f"{c}_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=f"{c}_{n}")
        for c in ("att", "attc") for n in ("trained", "random", "raw")},
     **{f"static_{n}": Spec(unit_intercept=False, epi_season=True, year=True, static=n)
-       for n in ("raw", "trained", "random")},
+       for n in ("raw", "trained", "random", "dtrained", "drandom")},
+    # attention over each district's own weeks, run by a V15 trained that way (bhee.attention --district)
+    **{f"{c}_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=f"{c}_{n}")
+       for c in ("datt", "dattc") for n in ("trained", "random")},
 }
 
 

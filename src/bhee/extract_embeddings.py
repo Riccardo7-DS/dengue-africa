@@ -18,11 +18,17 @@ Static-branch input groups (other channels held at their mean, 0): static_all; s
 surveillance-capacity layer); terrain (elevation, slope); access (travel time, population). Blanking channels of one
 shared encoder only approximates separate encoders.
 
+Checkpoints trained with --era5_pool / --static_pool / --lc_pool district (V15's district attention) also give:
+    era5_gated  weekly, 128 ch: CNN output times the spatial weight, averaged over the district. V15's temporal attention
+                over 9 such weeks is applied afterwards (bhee.attention --district); med_branch.pt holds the weights.
+    era5_vec    the branch's own district output (forward_districts), only at the last week of each window: a check
+    static_vec, lc_vec   district outputs of the static and land-cover branches, after attention over the pixels
+
 Encoders: trained; random (all branches re-initialised, batch-norm statistics re-estimated on these inputs).
 --zero_location: latitude/longitude channels of the ERA5 input set to 0.
 
 Checks, all fatal: (1) the model's predictions on a sample of an existing weekly dump are reproduced (--check_dump), so
-checkpoint, channel order and normalisation are right; (2) for ERA5, land cover, static and night lights, the row order
+checkpoint, channel order and normalisation are right (--check_npz: the predictions that the training job wrote itself); (2) for ERA5, land cover, static and night lights, the row order
 used for pooling fits the label grid better than the flipped one.
 
 Usage (all other flags are training.py's, copied from submit_v15_s1_br_hnd_dom_weekly.pbs):
@@ -83,6 +89,12 @@ def randomise(model, seed: int) -> None:
     for m in model.modules():
         if hasattr(m, "reset_parameters"):
             m.reset_parameters()
+        if isinstance(m, torch.nn.MultiheadAttention):
+            m._reset_parameters()
+    for b in (model.static_branch, getattr(model, "lc_branch", None)):
+        if hasattr(b, "district_pool"):                       # as at the start of training: the plain district mean
+            torch.nn.init.zeros_(b.district_pool.score[-1].weight)
+            torch.nn.init.zeros_(b.district_pool.score[-1].bias)
     enc = model.high_branch.encoder
     if hasattr(enc, "init_weights"):
         enc.init_weights()
@@ -134,7 +146,20 @@ class Tile:
         x = torch.nan_to_num(x, nan=0.0)
         if zero_location:
             x[:, -4:] = 0.0
+        if getattr(self.b, "era5_cell_coords", False):         # cell locations, as forward_districts expects them
+            from models.model_utils import era5_cell_channels
+            inside = lambda v, s: v[(v >= s.start) & (v <= s.stop)]
+            self.loc = era5_cell_channels(img, inside(e.y_coords, self.y), inside(e.x_coords, self.x), self.zlat,
+                                          self.zlon, self.b.patch_size_era5).to(self.dev)
         return x.to(self.dev), lat, lon
+
+    def zone_map(self):
+        """Label grid as the model sees it: [1, 102, 102], 0 outside every district; rows and columns actually filled."""
+        H, W = self.b.patch_size_static
+        n, m = min(self.zone.shape[0], H), min(self.zone.shape[1], W)
+        z = torch.zeros(1, H, W, dtype=torch.long, device=self.dev)
+        z[0, :n, :m] = torch.as_tensor(self.zone[:n, :m].clip(min=0), device=self.dev)
+        return z, self.zlat[:n], self.zlon[:m]
 
     def raster(self, a, size):
         """Pad/crop as the dataset does, and the cell centres of the unpadded part (rasters are north-up)."""
@@ -198,6 +223,12 @@ def extract(model, compute_loss_fn, test_dataset, device, cfg, logger, out_dir, 
     meta = {"argv": sys.argv[1:], "options": vars(OPT) | {"bhee_out": str(out)}, "static_norm": tr._STATIC_NORM}
     if OPT.check_dump:
         meta["reproduced"] = check_dump(model, compute_loss_fn, test_dataset, device, cfg, logger, zone_codes, pred_buffer)
+    if OPT.check_npz:
+        meta["reproduced"] = check_npz(model, compute_loss_fn, test_dataset, device, cfg, logger, zone_codes, pred_buffer)
+    pools = {k: getattr(model, f"{k}_pool", "tile") for k in ("era5", "static", "lc")}
+    if len(set(pools.values())) != 1:
+        raise RuntimeError(f"mixed poolings are not supported: {pools}")
+    district = pools["era5"] == "district"
     if OPT.encoder == "random":
         randomise(model, OPT.random_seed)
 
@@ -223,6 +254,9 @@ def extract(model, compute_loss_fn, test_dataset, device, cfg, logger, out_dir, 
     if OPT.encoder == "random":
         calibrate_bn(model, tiles, weeks, ends, t_ref, logger)
 
+    if district:
+        torch.save(model.med_branch.state_dict(), out / "med_branch.pt")
+
     acc = {p: {} for p in POOLS}
     chk = OrientationCheck()
 
@@ -242,6 +276,12 @@ def extract(model, compute_loss_fn, test_dataset, device, cfg, logger, out_dir, 
             if x is None:
                 continue
             fm = era5_map(model, x)
+            if district:
+                gated = fm * model.med_branch.spatial_attn(fm)
+                z, zla, zlo = tile.zone_map()
+                v = model.med_branch.forward_districts(torch.cat([x, tile.loc.expand(T, -1, -1, -1)], 1)[None], z)[1][0]
+                if x[:, :-6].flatten(1).any(1).all():          # complete windows only
+                    add("era5_vec", v, zla, zlo, pooler, (len(weeks), v.shape[0]), at=(e,))
             valid = (x[-1, :-6].abs().sum(0) > 0).cpu().numpy()[:len(lat), :len(lon)]
             if e == ends[-2]:
                 chk.add("era5", valid.astype(float), lat, lon, land, rlat, rlon)
@@ -251,6 +291,8 @@ def extract(model, compute_loss_fn, test_dataset, device, cfg, logger, out_dir, 
                     continue
                 done[k] = True
                 add("era5", fm[j], lat, lon, pooler, (len(weeks), fm.shape[1]), at=(k,), valid=valid)
+                if district:
+                    add("era5_gated", gated[j], lat, lon, pooler, (len(weeks), fm.shape[1]), at=(k,), valid=valid)
         # land cover and static stack
         x, lat, lon = tile.landcover(OPT.static_year)
         raw = torch.nan_to_num(x, nan=0.0)
@@ -259,7 +301,14 @@ def extract(model, compute_loss_fn, test_dataset, device, cfg, logger, out_dir, 
         ids = raw[0].long().clamp(0, 18)
         add("raw_lc", F.one_hot(ids, 19).permute(2, 0, 1).float(), lat, lon, pooler, (19,))
         add("lc", lc_map(model, raw[None].to(device))[0], lat, lon, pooler, (64,))
+        if district:
+            z, zla, zlo = tile.zone_map()
+            v = model.lc_branch.forward_districts(raw[None].to(device), z)[1][0]
+            add("lc_vec", v, zla, zlo, pooler, (v.shape[0],))
         x, lat, lon = tile.static(t_ref)
+        if district:
+            v = model.static_branch.forward_districts(x, z)[1][0]
+            add("static_vec", v, zla, zlo, pooler, (v.shape[0],))
         chk.add("static", x[0, 1, :len(lat), :len(lon)].cpu().numpy(), lat, lon, land, rlat, rlon)
         add("raw_static", x[0, 1:], lat, lon, pooler, (x.shape[1] - 1,))
         for g, ch in STATIC_GROUPS.items():
@@ -320,6 +369,34 @@ def check_dump(model, compute_loss_fn, test_dataset, device, cfg, logger, zone_c
     return res
 
 
+def check_npz(model, compute_loss_fn, test_dataset, device, cfg, logger, zone_codes, pred_buffer) -> dict:
+    """Re-score 300 test samples and compare with test_predictions_<year>_rank*.npz, written by the training job itself.
+    Those files have no week: rows are matched on district and scaled count, using only pairs that occur once in both."""
+    from models.test_dump_weekly import _bhee_original_run as run
+    base, idx = test_dataset.dataset, np.asarray(test_dataset.indices)
+    pick = np.random.default_rng(0).choice(idx, min(300, len(idx)), replace=False)
+    run(model, compute_loss_fn, torch.utils.data.Subset(base, pick.tolist()), device, cfg, logger,
+        Path(OPT.bhee_out), zone_codes, pred_buffer, batch_size=8, file_name="check_predictions.parquet")
+    a = pd.read_parquet(Path(OPT.bhee_out) / "check_predictions.parquet")
+    a["year"] = pd.to_datetime(a["week"]).dt.year
+    b = []
+    for f in sorted(Path(OPT.check_npz).glob("test_predictions_20*_rank*.npz")):
+        n = np.load(f)
+        b.append(pd.DataFrame({"zone": n["zone_codes"][n["zone_idx"] - 1], "y": n["y"], "lam": n["lam"],
+                               "year": int(f.stem.split("_")[2])}))
+    if not b:
+        raise RuntimeError(f"no test_predictions_*.npz in {OPT.check_npz}")
+    key = ["zone", "year", "yr"]
+    a, b = (d.assign(yr=d["y"].round(4)).drop_duplicates(key, keep=False) for d in (a, pd.concat(b)))
+    m = a[a["y"] % 1 != 0].merge(b, on=key, suffixes=("", "_old"))       # fractional counts identify the tile as well
+    err = float(np.median(np.abs(np.log(m["lam"].clip(1e-6)) - np.log(m["lam_old"].clip(1e-6))))) if len(m) else np.inf
+    res = {"rows": len(m), "median_abs_log_ratio": err}
+    logger.info(f"bhee: reproduced the training job's test predictions {res}")
+    if len(m) < 50 or err > 0.02:
+        raise RuntimeError(f"existing V15 predictions are not reproduced: {res}")
+    return res
+
+
 def calibrate_bn(model, tiles, weeks, ends, t_ref, logger) -> None:
     """Batch-norm running statistics of a random encoder, averaged over real inputs."""
     bn = [m for b in (model.med_branch, model.static_branch) for m in b.modules()
@@ -347,6 +424,7 @@ def main() -> None:
     ap.add_argument("--zero_location", action="store_true")
     ap.add_argument("--static_year", type=int, default=2018, help="land cover and night-light year (<= training end)")
     ap.add_argument("--check_dump", default=None, help="existing test_predictions_weekly.parquet of the same checkpoint")
+    ap.add_argument("--check_npz", default=None, help="run folder with the test_predictions_*.npz of the same checkpoint")
     ap.add_argument("--max_tiles", type=int, default=0, help="debug run on the first tiles")
     ns, rest = ap.parse_known_args()
     vars(OPT).update(vars(ns))

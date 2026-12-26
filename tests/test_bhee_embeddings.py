@@ -113,8 +113,8 @@ def make_base(weeks, flip=False):
     return b
 
 
-@pytest.fixture(scope="module")
-def net():
+@pytest.fixture(scope="module", params=["tile"])
+def net(request):
     monkey = pytest.MonkeyPatch()
     # packages without their __init__ (which import the whole pipeline)
     for name in ("models", "utils"):
@@ -127,6 +127,14 @@ def net():
                                     "Surveillance_map_wmean_4326"], "gpw": {}}
     tr._model_static_input = lambda x, pop, zero_risk: torch.cat([x, pop[:, None]], 1)
     monkey.setitem(sys.modules, "models.training", tr)
+    # model_utils imports torchgeo: take only the one function that is needed
+    import ast
+    mu = types.ModuleType("models.model_utils")
+    mu.np, mu.torch = np, torch
+    tree = ast.parse((SRC / "models/model_utils.py").read_text())
+    f = [n for n in tree.body if getattr(n, "name", "") == "era5_cell_channels"]
+    exec(compile(ast.Module(body=f, type_ignores=[]), "model_utils.py", "exec"), mu.__dict__)
+    monkey.setitem(sys.modules, "models.model_utils", mu)
     pkg.training = tr
     make = timm.create_model
     timm.create_model = lambda *a, **k: make(*a, **{**k, "pretrained": False})
@@ -134,7 +142,7 @@ def net():
         from models.transformer import DenguePredictor
         torch.manual_seed(0)
         m = DenguePredictor(med_in_ch=8, static_in_ch=6, add_lc=True, num_zones=30, output_size=(8, 8), hidden_dim=8,
-                            decoder_channels=2)
+                            decoder_channels=2, **{f"{k}_pool": request.param for k in ("era5", "static", "lc")})
     finally:
         timm.create_model = make
     m.high_branch.encoder.set_grad_checkpointing(False)
@@ -162,9 +170,10 @@ def run(net, tmp, monkeypatch, flip=False, **opt):
     from bhee import extract_embeddings as ee
     weeks = pd.date_range("2017-10-02", periods=70, freq="7D")
     vars(ee.OPT).update(dict(bhee_out=str(tmp), encoder="trained", random_seed=1, zero_location=False, static_year=2018,
-                             check_dump=None, max_tiles=0) | opt)
+                             check_dump=None, check_npz=None, max_tiles=0) | opt)
     monkeypatch.setattr(ee, "MIN_TILES_CHECK", 2)
     base = make_base(weeks, flip)
+    base.era5_cell_coords = getattr(net, "era5_pool", "tile") == "district"
     log = types.SimpleNamespace(info=lambda *a: None)
     ee.extract(net, None, types.SimpleNamespace(dataset=base), torch.device("cpu"), {"device": "cpu", "amp": False},
                log, tmp, 100 + np.arange(30), [])
@@ -216,3 +225,44 @@ def test_main_block_runs_inside_the_module(tmp_path, monkeypatch):
     import fake_training
     ee.run_main_block(fake_training)
     assert fake_training.f() == 5
+
+
+@pytest.mark.parametrize("net", ["district"], indirect=True)
+@pytest.mark.parametrize("encoder", ["trained", "random"])
+def test_district_attention_is_reproduced(net, tmp_path, monkeypatch, encoder):
+    """Weekly features + the attention applied afterwards = the district output of V15's own branch."""
+    import copy
+    from bhee.attention import attended
+    from models.transformer import MediumResBranchAttention
+    out, weeks = run(copy.deepcopy(net), tmp_path, monkeypatch, encoder=encoder)
+    m = MediumResBranchAttention(in_ch=8, out_dim=128).eval()
+    m.load_state_dict(torch.load(tmp_path / "med_branch.pt", weights_only=True))
+    a = attended(m, out["era5_gated"]["mean"], f=lambda m, b: m._temporal(b))
+    b = out["era5_vec"]["mean"]
+    ok = np.isfinite(a).all(2) & np.isfinite(b).all(2)
+    assert ok.any(1).sum() >= 6 and ok.any(0).sum() >= 5
+    whole = [0, 1]            # inside one tile; at the coast this synthetic sea has 0 instead of NaN, which only V15 counts as land
+    d = np.linalg.norm(a - b, axis=2) / np.linalg.norm(b, axis=2)
+    assert np.nanmax(np.where(ok, d, np.nan)[whole]) < 0.005
+    assert np.isfinite(out["static_vec"]["mean"]).all(1).sum() >= 6 and out["lc_vec"]["mean"].shape[0] == 30
+
+
+def test_npz_check(tmp_path, monkeypatch):
+    from bhee import extract_embeddings as ee
+    rng, n = np.random.default_rng(0), 400
+    d = pd.DataFrame({"week": pd.Timestamp("2022-05-02"), "zone": rng.integers(100, 130, n), "y": rng.gamma(1, 9, n),
+                      "lam": rng.gamma(1, 9, n)})
+    mod = types.ModuleType("models.test_dump_weekly")
+    mod._bhee_original_run = lambda *a, file_name, **k: d.to_parquet(tmp_path / file_name)
+    monkeypatch.setitem(sys.modules, "models.test_dump_weekly", mod)
+    ee.OPT.bhee_out, ee.OPT.check_npz = str(tmp_path), str(tmp_path)
+    ds = types.SimpleNamespace(dataset=[0] * n, indices=np.arange(n))
+    log = types.SimpleNamespace(info=lambda *a: None)
+
+    def save(lam):
+        np.savez(tmp_path / "test_predictions_2022_rank0.npz", zone_codes=np.arange(100, 130), y=d["y"], lam=lam,
+                 zone_idx=d["zone"] - 99)
+        return ee.check_npz(None, None, ds, None, {}, log, None, None)
+    assert save(d["lam"])["median_abs_log_ratio"] < 1e-9
+    with pytest.raises(RuntimeError):
+        save(d["lam"] * 1.2)

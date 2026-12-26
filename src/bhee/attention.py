@@ -11,7 +11,12 @@ the raw district ERA5, 6 variables x 9 weeks). Each is reduced to 8 components w
     att_*   the district's own mean: only the change over time is left (main test of the temporal attention)
     attc_*  the country's mean: also keeps the differences between districts, which dominate the variance
 
+With --district NAME (extractions NAME_trained and NAME_random of a V15 trained with --era5_pool district) nothing is
+approximated: V15 itself ran the attention on district weeks. Outputs: datt_*, dattc_* {trained, random}, and
+static_d{trained,random}.parquet, the district outputs of the static and land-cover branches.
+
 Usage  PYTHONPATH=src ~/venvs/dengue-torch/bin/python -m bhee.attention --checkpoint model_state_epoch_22.pth
+       PYTHONPATH=src ~/venvs/dengue-torch/bin/python -m bhee.attention --district s4_all_203815
 Output outputs/bhee/cache_v2/{att,attc}_{trained,random,raw}.npz: x [zones, weeks, 8], zone, week
 """
 from __future__ import annotations
@@ -60,8 +65,8 @@ def after_cnn(m, f):
     return m.fc(h.mean(1))
 
 
-def attended(m, x: np.ndarray, chunk: int = 200) -> np.ndarray:
-    """[zones, weeks, 128] -> the same shape, row s from weeks s-8..s; NaN where a week is missing."""
+def attended(m, x: np.ndarray, chunk: int = 200, f=after_cnn) -> np.ndarray:
+    """[zones, weeks, 128] -> the same shape, row s from weeks s-8..s; NaN where a week is missing. f(m, windows)."""
     import torch
     out = np.full(x.shape, np.nan, np.float32)
     with torch.inference_mode():
@@ -70,7 +75,7 @@ def attended(m, x: np.ndarray, chunk: int = 200) -> np.ndarray:
             ok = np.isfinite(w).all((2, 3))
             y = np.full(w.shape[:2] + (x.shape[2],), np.nan, np.float32)
             if ok.any():
-                y[ok] = np.concatenate([after_cnn(m, b).numpy() for b in torch.from_numpy(w[ok].copy()).split(50000)])
+                y[ok] = np.concatenate([f(m, b).numpy() for b in torch.from_numpy(w[ok].copy()).split(50000)])
             out[i:i + chunk, T - 1:] = y
     return out
 
@@ -108,14 +113,52 @@ def reduce(x: np.ndarray, country: np.ndarray, weeks: np.ndarray, by_district: b
     return np.clip(z, -4, 4)
 
 
+def district_run(name: str, lab: pd.Series) -> None:
+    """Weekly inputs and static descriptions from a V15 with district-level attention, trained and untrained."""
+    import torch
+
+    from bhee.covariates import reduce_blocks
+    for kind in ("trained", "random"):
+        D = EMB / f"{name}_{kind}"
+        z, v = np.load(D / "era5_gated.npz"), np.load(D / "era5_vec.npz")
+        keep = np.isin(z["zone"], lab.index)
+        zones, weeks = z["zone"][keep], z["week"].astype("datetime64[D]")
+        country = lab.reindex(zones).to_numpy(str)
+        m = branch(None)
+        m.load_state_dict(torch.load(D / "med_branch.pt", map_location="cpu", weights_only=True), strict=True)
+        x = attended(m.eval(), z["mean"][keep], f=lambda m, b: m._temporal(b))
+        # V15's own district output exists for one week in nine: both must agree (districts cut by a tile edge or
+        # without an ERA5 land cell differ slightly, hence a correlation and not equality)
+        a, b = x.reshape(-1, x.shape[2]), v["mean"][keep].reshape(-1, x.shape[2])
+        ok = np.isfinite(a).all(1) & np.isfinite(b).all(1)
+        a, b = a[ok] - a[ok].mean(0), b[ok] - b[ok].mean(0)
+        r = float((a * b).sum() / np.sqrt((a ** 2).sum() * (b ** 2).sum()))
+        gap = np.median(np.linalg.norm(a - b, axis=1) / np.linalg.norm(b, axis=1))
+        print(f"{kind}: agreement with V15's own district output r = {r:.4f}, median gap {gap:.2%}, {ok.sum():,} rows")
+        if r < 0.98:
+            raise RuntimeError("the attention output is not reproduced")
+        for out in ("datt", "dattc"):
+            y = reduce(x, country, weeks, out == "datt")
+            np.savez(CACHE / f"{out}_{kind}.npz", x=y.astype(np.float32), zone=zones, week=weeks)
+            print(out, kind, y.shape, f"finite {np.isfinite(y[:, T:]).mean():.4f}", flush=True)
+        s = reduce_blocks([np.load(D / f"{n}.npz")["mean"][keep] for n in ("static_vec", "lc_vec")], country, "BRAZIL")
+        pd.DataFrame(s, index=pd.Index(zones, name="zone"), columns=[f"z{i}" for i in range(s.shape[1])]
+                     ).to_parquet(CACHE / f"static_d{kind}.parquet")
+
+
 def main() -> None:
     import sys
     sys.path.insert(0, str(ROOT / "scripts" / "adapt"))
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--checkpoint", type=Path, required=True)
+    ap.add_argument("--checkpoint", type=Path)
+    ap.add_argument("--district", help="extraction name of a V15 with district-level attention")
     ap.add_argument("--zones", type=Path, default=CACHE / "zones.parquet", help="zone and country of every district")
     a = ap.parse_args()
     lab = pd.read_parquet(a.zones).set_index("zone")["country"]
+    if a.district:
+        return district_run(a.district, lab)
+    if a.checkpoint is None:
+        ap.error("--checkpoint or --district is needed")
     for kind in ("trained", "random", "raw"):
         z = np.load(EMB / f"s1_br_199950_{'random' if kind == 'random' else 'trained'}/era5.npz")
         keep = np.isin(z["zone"], lab.index)
