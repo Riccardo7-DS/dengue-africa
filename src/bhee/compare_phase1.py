@@ -8,7 +8,7 @@ Outbreak week: y above the district's 90th percentile of reported weeks 2013-202
 (predictive mean) above the same threshold. The threshold uses past local counts even at budget 0: it defines the event,
 and no model sees it.
 
-Usage  PYTHONPATH=src python -m bhee.compare_phase1        -> outputs/bhee/phase1_v3/B/{metrics,differences,macro}.csv
+Usage  PYTHONPATH=src python -m bhee.compare_phase1        -> outputs/bhee/phase1_v4/B/{metrics,differences,macro}.csv
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import pandas as pd
 from bhee.data import ROOT, PanelRows
 from bhee.scoring import paired_bootstrap
 
-B = ROOT / "outputs/bhee/phase1_v3/B"        # two-stage source fit, NUTS for small local budgets
+B = ROOT / "outputs/bhee/phase1_v4/B"        # two-stage source fit, NUTS for small local budgets
 KEY = ["horizon", "budget", "country"]
 ROW = ["zone", "week"]
 
@@ -38,7 +38,8 @@ def metrics(g: pd.DataFrame) -> pd.Series:
     ok = np.isfinite(g["thr"].to_numpy())
     tp = (ev & al).sum()
     return pd.Series({
-        "n": len(g), "log_score": g["log_score"].mean(), "crps": g["crps"].mean(), "mae": np.abs(p - y).mean(),
+        "n": len(g), "log_score": g["log_score"].mean(), "crps": g["crps"].mean(), "mae": np.abs(p - y).mean(), "mae_median": np.abs(g["median"] - y).mean(),
+        "log_bias_median": np.log(max(g["median"].sum(), 1) / max(y.sum(), 1)),
         "rmse": np.sqrt(((p - y) ** 2).mean()), "rmsle": np.sqrt(((np.log1p(p) - np.log1p(y)) ** 2).mean()),
         "log_bias": np.log(p.sum() / max(y.sum(), 1)), "spearman": pd.Series(p).corr(pd.Series(y), method="spearman"),
         "pearson_log": np.corrcoef(np.log1p(p), np.log1p(y))[0, 1],
@@ -68,9 +69,9 @@ def main() -> None:
     met, dif, mac = [], [], []
     for h in a.horizons:
         thr = thresholds(h)
-        parts = [pd.read_parquet(ROOT / f"outputs/bhee/baselines/rows_h{h}.parquet")]
+        parts = [pd.read_parquet(ROOT / f"outputs/bhee/baselines_v2/rows_h{h}.parquet")]
         parts += [pd.read_parquet(f) for f in sorted(B.glob(f"rows_h{h}_*.parquet"))]
-        cols = [*KEY, "model", *ROW, "admin1", "y", "log_score", "crps", "pred", "lo80", "hi80", "lo95", "hi95"]
+        cols = [*KEY, "model", *ROW, "admin1", "y", "log_score", "crps", "pred", "median", "lo80", "hi80", "lo95", "hi95"]
         d = pd.concat([p[[c for c in cols if c in p]] for p in parts], ignore_index=True)
         d["budget"] = d["budget"].astype(str)
         if d.duplicated([*KEY, "model", *ROW]).any():

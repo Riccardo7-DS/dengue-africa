@@ -13,7 +13,7 @@ Budgets: months of local labels; "full" = every label since 2013. Model "endemic
 the strict zero-shot scenario; the other models at k = 0 are "parameter transfer" (recent cases are inputs).
 
 Usage  PYTHONPATH=src python -m bhee.run_phase1 --horizon 1 --period B --models country_us --targets PERU --tag x
-Output outputs/bhee/phase1_v3/<period>/scores_<tag>.csv, rows_<tag>.parquet, params_<tag>.csv
+Output outputs/bhee/phase1_v4/<period>/scores_<tag>.csv, rows_<tag>.parquet, params_<tag>.csv
 """
 from __future__ import annotations
 
@@ -34,7 +34,8 @@ PERIODS = {"V": ("2019-01-01", "2020-02-29"), "B": ("2022-01-01", "2024-12-31")}
 TARGETS = ("ARGENTINA", "BOLIVIA", "BRAZIL", "COLOMBIA", "MEXICO", "NICARAGUA", "PANAMA", "PARAGUAY", "PERU",
            "VENEZUELA")
 NUTS_ROWS = 4000
-KEEP = ["zone", "week", "admin1", "y", "truncated", "log_score", "pred", "crps", "lo80", "hi80", "lo95", "hi95", "pit"]
+MAX_RHAT = 1.05
+KEEP = ["zone", "week", "admin1", "y", "truncated", "log_score", "pred", "median", "crps", "lo80", "hi80", "lo95", "hi95", "pit"]
 
 
 def main() -> None:
@@ -53,7 +54,7 @@ def main() -> None:
     ap.add_argument("--nuts_rows", type=int, default=NUTS_ROWS, help="NUTS for the target step up to this many local rows, "
                     "SVI above; the variational fit is too narrow in the tails when local data are few")
     ap.add_argument("--tag", required=True)
-    ap.add_argument("--out", type=Path, default=ROOT / "outputs/bhee/phase1_v3")
+    ap.add_argument("--out", type=Path, default=ROOT / "outputs/bhee/phase1_v4")
     a = ap.parse_args()
     out = a.out / a.period
     out.mkdir(parents=True, exist_ok=True)
@@ -96,6 +97,10 @@ def main() -> None:
                     nuts = len(sup) <= a.nuts_rows
                     fit, kw = (fit_nuts, {}) if nuts else (fit_svi, {"steps": a.target_steps, "n_draws": a.draws})
                     pt, fi = fit(dsup, spec, prior, seed=a.seed, **kw)
+                    if nuts and fi["max_rhat"] > MAX_RHAT:          # a stuck chain: longer run from the variational fit
+                        start, _ = fit_svi(dsup, spec, prior, seed=a.seed, steps=a.target_steps, n_draws=a.draws)
+                        old, (pt, fi) = fi["max_rhat"], fit_nuts(dsup, spec, prior, 1500, 1000, seed=a.seed, start=start)
+                        print(f"   refit {target} budget {b}: R-hat {old:.2f} -> {fi['max_rhat']:.3f}", flush=True)
                 else:
                     pt = sample_prior(dev, spec, prior, a.draws, a.seed)
                 r = score_rows(ev, *draws_mu(pt, arrays(dev), spec), seed=a.seed)

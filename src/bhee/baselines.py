@@ -5,8 +5,8 @@
     V15      frozen V15 trained on Brazil only (S1, three seeds): zero-shot at budget 0, country intercept and
              dispersion fitted on the local months otherwise (method A_alpha). V15 uses no case history and has the ERA5
              up to the first day of the target week, so its forecast is the same at every horizon.
-    EE2, EE2-P, EE3-P   existing endemic-epidemic models (row predictions of phase4_scarcity.py --save_predictions)
-Usage  PYTHONPATH=src python -m bhee.baselines --horizon 1            -> outputs/bhee/baselines/rows_h1.parquet
+    EE2, EE2-P, EE3-P   existing endemic-epidemic models (row predictions of bhee.ee_baselines --save_predictions)
+Usage  PYTHONPATH=src python -m bhee.baselines --horizon 1            -> outputs/bhee/baselines_v2/rows_h1.parquet
 """
 from __future__ import annotations
 
@@ -19,11 +19,11 @@ from bhee.data import ROOT, PanelRows
 from bhee.run_phase1 import TARGETS
 from bhee.scoring import score_rows
 
-OUT = ROOT / "outputs/bhee/baselines"
+OUT = ROOT / "outputs/bhee/baselines_v2"
 BUDGETS = ("0", "1", "3", "6", "12", "21", "full")
 MIN_SUPPORT = 10
 SEVERITY = {0: "full", 3: "6", 4: "3", 5: "1", 2: "12"}      # phase4 "short" levels: full, 24m, 12m, 6m, 3m, 1m
-KEEP = ["zone", "week", "admin1", "y", "truncated", "log_score", "pred", "crps", "lo80", "hi80", "lo95", "hi95", "pit"]
+KEEP = ["zone", "week", "admin1", "y", "truncated", "log_score", "pred", "median", "crps", "lo80", "hi80", "lo95", "hi95", "pit"]
 
 
 def nb_rows(ev: pd.DataFrame, mu: np.ndarray, alpha, seed: int = 0, draws: int = 200) -> pd.DataFrame:

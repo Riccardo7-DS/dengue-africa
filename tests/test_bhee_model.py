@@ -128,3 +128,16 @@ def test_two_stage_pooling_recovers_mean_and_spread():
     assert q["max_rhat"] < 1.05 and q["divergences"] == 0
     assert np.all(np.abs(q["g"].mean(0) - g) < 4 * sd / np.sqrt(40)) and np.allclose(q["sd"].mean(0) / sd, 1, atol=.45)
     assert set(prior) >= {"a_mean", "a_sd", "tau_log_mean", "ysd_a", "ysd_k", "ysd_log_alpha"}
+
+
+def test_neighbour_rates_ignore_districts_without_credible_population():
+    from types import SimpleNamespace
+
+    from bhee.data import neighbour_matrix
+    rng = np.random.default_rng(0)
+    z = pd.DataFrame({"country": ["A"] * 30 + ["B"] * 8, "lon": rng.uniform(0, 5, 38), "lat": rng.uniform(0, 5, 38),
+                      "population": 5e4})
+    z.loc[3, "population"] = 0.002
+    W = neighbour_matrix(SimpleNamespace(zones=z, cfg=SimpleNamespace(k_neighbours=10))).toarray()
+    assert np.allclose(W.sum(1), 1) and not W[:, 3].any() and not np.diag(W).any()
+    assert ((W[:30] > 0).sum(1) == 10).all() and not W[:30, 30:].any() and ((W[30:] > 0).sum(1) == 7).all()
