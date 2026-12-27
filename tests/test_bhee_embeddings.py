@@ -266,3 +266,19 @@ def test_npz_check(tmp_path, monkeypatch):
     assert save(d["lam"])["median_abs_log_ratio"] < 1e-9
     with pytest.raises(RuntimeError):
         save(d["lam"] * 1.2)
+
+
+def test_zone_map_shifts_a_tile_that_starts_north_of_the_label_grid():
+    from types import SimpleNamespace
+
+    import bhee.extract_embeddings as ee
+    t = object.__new__(ee.Tile)
+    t.x, t.y, t.dev = slice(0, 1), slice(0, 1), torch.device("cpu")
+    t.b = SimpleNamespace(patch_size_static=(10, 10), _label_offset=lambda x, y: (3, 0))
+    t.zone, t.zlat, t.zlon = np.full((7, 10), 5), 10 - 0.5 * np.arange(7), 0.5 * np.arange(10)
+    z, lat, lon = t.zone_map()
+    assert (z[0, :3] == 0).all() and (z[0, 3:] == 5).all()
+    assert np.allclose(lat, 11.5 - 0.5 * np.arange(10)) and np.allclose(lon, t.zlon)
+    del t.b._label_offset                                  # older model code: top-left corner
+    z, lat, lon = t.zone_map()
+    assert (z[0, :7] == 5).all() and (z[0, 7:] == 0).all() and np.allclose(lat, t.zlat)

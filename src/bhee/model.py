@@ -44,6 +44,7 @@ BLOCKS = {
     "wl": (1, -2.0, 1.0, 1.0),            # last-year weight, logit against the own weight
     "log_alpha": (1, 0.0, 1.0, 0.7),      # overdispersion
     "we": (8, 0.0, 0.3, 0.15),            # weather slopes, endemic (per within-country sd)
+    "wa": (8, 0.0, 0.3, 0.15),            # slopes of a second weather input, endemic (bhee.anomalies)
     "wk": (8, 0.0, 0.15, 0.1),            # weather slopes, epidemic
     "wz": (8, 0.0, 0.3, 0.2),             # static slopes, endemic (per sd of a component)
 }
@@ -64,6 +65,7 @@ class Spec:
     weather_end: bool = False
     weather_epi: bool = False
     weather_src: str = "month"            # EE3's monthly terms, or a file of bhee.attention: 9 weeks
+    weather_src2: str = ""                # a second file with its own 8 slopes, columns 8-15 of x
     static: str = ""                      # "", raw, trained or random
     static_fixed: bool = False            # the target keeps the source countries' mean mapping wz
     epidemic: bool = True                 # False: endemic part only (strict zero-shot)
@@ -72,7 +74,7 @@ class Spec:
         out = ["a", "beta", "log_alpha"]
         if self.epidemic:
             out += ["k", "wn"] + ["g"] * self.epi_season + ["wl"] * self.last_year
-        return out + ["we"] * self.weather_end + ["wk"] * self.weather_epi + ["wz"] * bool(self.static)
+        return out + ["we"] * self.weather_end + ["wa"] * bool(self.weather_src2) + ["wk"] * self.weather_epi + ["wz"] * bool(self.static)
 
     @property
     def weather(self) -> bool:
@@ -113,6 +115,13 @@ SPECS = {
         ("envfix", {"static": "env", "static_fixed": True}),             # the same, mapping not updated locally
         ("shuffled", {"static": "shuffled"}),                            # control: environment of another district
         ("reg", {"static": "env", "unit_intercept": False}))},           # environment as a plain covariate
+    # Follow-up Phase 2: parts of the raw ERA5 of attc_raw (bhee.anomalies)
+    **{f"dec_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=f"dec_{n}")
+       for n in ("level", "seas", "anom", "clim")},
+    **{f"dec_clim_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src="dec_clim",
+                             weather_src2=f"dec_{n}") for n in ("anom", "anomold")},
+    # Follow-up Phase 3: strict zero-shot with weather, no case input at all
+    "endemic_attc_raw": Spec(epidemic=False, year=True, weather_end=True, weather_src="attc_raw"),
 }
 
 
@@ -136,7 +145,9 @@ def mean(p: dict, d: dict, spec: Spec):
     if spec.unit_intercept:
         eta = eta + p["u"][u]
     if spec.weather_end:
-        eta = eta + (p["we"][c] * d["x"]).sum(-1)
+        eta = eta + (p["we"][c] * d["x"][:, :8]).sum(-1)
+    if spec.weather_src2:
+        eta = eta + (p["wa"][c] * d["x"][:, 8:]).sum(-1)
     if spec.static:
         eta = eta + (p["wz"][c] * d["z"][u]).sum(-1)
     mu = jnp.exp(jnp.clip(d["log_pop"] + eta, -30, 30))
@@ -145,7 +156,7 @@ def mean(p: dict, d: dict, spec: Spec):
         if spec.epi_season:
             k = k + (p["g"][c] * d["season"]).sum(-1)
         if spec.weather_epi:
-            k = k + (p["wk"][c] * d["x"]).sum(-1)
+            k = k + (p["wk"][c] * d["x"][:, :8]).sum(-1)
         en = jnp.exp(p["wn"][c, 0])
         el = jnp.exp(p["wl"][c, 0]) if spec.last_year else 0.0
         mu = mu + jnp.exp(jnp.clip(k, -10, 3)) * (d["own"] + en * d["nbr"] + el * d["ly"]) / (1.0 + en + el)

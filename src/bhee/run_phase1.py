@@ -8,7 +8,7 @@ For every target country, horizon and model: (1) fit the hierarchy on the other 
 first issue date, (2) freeze the global parameters, (3) update only the target's country and district parameters (NUTS up to NUTS_ROWS local rows, else SVI) on its
 last k months (k = 0: the transfer prior itself), (4) score the evaluation period.
 
-Periods: V = 2019-01..2020-02 (model choice), B = 2022-2024 (test).
+Periods: V = 2019-01..2020-02 and A = 2020-03..2021-12 (model choice), B = 2022-2024 (test).
 Budgets: months of local labels; "full" = every label since 2013. Model "endemic" uses no case inputs, so its k = 0 is
 the strict zero-shot scenario; the other models at k = 0 are "parameter transfer" (recent cases are inputs).
 
@@ -31,7 +31,7 @@ from bhee.inference import (fit_nuts, fit_source_country, fit_svi, pool_countrie
 from bhee.model import SPECS, arrays, draws_mu
 from bhee.scoring import score_rows, summarise
 
-PERIODS = {"V": ("2019-01-01", "2020-02-29"), "B": ("2022-01-01", "2024-12-31")}
+PERIODS = {"V": ("2019-01-01", "2020-02-29"), "A": ("2020-03-01", "2021-12-31"), "B": ("2022-01-01", "2024-12-31")}
 TARGETS = ("ARGENTINA", "BOLIVIA", "BRAZIL", "COLOMBIA", "MEXICO", "NICARAGUA", "PANAMA", "PARAGUAY", "PERU",
            "VENEZUELA")
 NUTS_ROWS = 4000
@@ -44,6 +44,8 @@ def design(P: PanelRows, d: pd.DataFrame, spec, countries=None, units=None):
     x = None
     if spec.weather:
         x = weather(P, d) if spec.weather_src == "month" else attention(spec.weather_src, d)
+        if spec.weather_src2:
+            x = np.hstack([x, attention(spec.weather_src2, d)])
     return build_design(d, countries, units, x=x, static=static(spec.static) if spec.static else None)
 
 
@@ -89,7 +91,7 @@ def main() -> None:
             continue
         for name in a.models:
             spec, t = SPECS[name], time.time()
-            if (spec.static not in ("", "env", "shuffled") or spec.weather and spec.weather_src not in ("month", "att_raw", "attc_raw")) and target == "BRAZIL":
+            if (spec.static not in ("", "env", "shuffled") or spec.weather and not spec.weather_src.startswith(("month", "att_raw", "attc_raw", "dec_"))) and target == "BRAZIL":
                 raise SystemExit("Brazil cannot be a target of the embedding models: the encoders and the PCA saw it")
             if a.source == "two_stage":
                 prior, q = pool_countries([v for (m, c), v in stage1.items() if m == name and c != target], spec, a.seed)

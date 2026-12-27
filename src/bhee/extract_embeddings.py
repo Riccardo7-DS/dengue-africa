@@ -150,16 +150,25 @@ class Tile:
             from models.model_utils import era5_cell_channels
             inside = lambda v, s: v[(v >= s.start) & (v <= s.stop)]
             self.loc = era5_cell_channels(img, inside(e.y_coords, self.y), inside(e.x_coords, self.x), self.zlat,
-                                          self.zlon, self.b.patch_size_era5).to(self.dev)
+                                          self.zlon, self.b.patch_size_era5, *self.offset()).to(self.dev)
         return x.to(self.dev), lat, lon
 
+    def offset(self) -> tuple:
+        """((rows, columns),) of the tile north and west of the label grid; () for model code older than 2026-12-27,
+        which put such labels in the tile's top-left corner."""
+        f = getattr(self.b, "_label_offset", None)
+        return (f(self.x, self.y),) if f else ()
+
     def zone_map(self):
-        """Label grid as the model sees it: [1, 102, 102], 0 outside every district; rows and columns actually filled."""
+        """Label grid as the model sees it: [1, 102, 102], 0 outside every district, and the cell centres of its rows and
+        columns up to the last filled one (extrapolated over the padding of a tile that starts outside the grid)."""
         H, W = self.b.patch_size_static
-        n, m = min(self.zone.shape[0], H), min(self.zone.shape[1], W)
+        r, c = (*self.offset(), (0, 0))[0]
+        n, m = min(self.zone.shape[0], H - r), min(self.zone.shape[1], W - c)
         z = torch.zeros(1, H, W, dtype=torch.long, device=self.dev)
-        z[0, :n, :m] = torch.as_tensor(self.zone[:n, :m].clip(min=0), device=self.dev)
-        return z, self.zlat[:n], self.zlon[:m]
+        z[0, r:r + n, c:c + m] = torch.as_tensor(self.zone[:n, :m].clip(min=0), device=self.dev)
+        before = lambda v, k: v[0] - np.arange(k, 0, -1) * (v[1] - v[0])
+        return z, np.r_[before(self.zlat, r), self.zlat[:n]], np.r_[before(self.zlon, c), self.zlon[:m]]
 
     def raster(self, a, size):
         """Pad/crop as the dataset does, and the cell centres of the unpadded part (rasters are north-up)."""
