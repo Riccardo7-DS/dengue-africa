@@ -168,3 +168,28 @@ def test_weather_slopes_are_recovered():
     we, wk = np.asarray(post["we"])[:, 0], np.asarray(post["wk"])[:, 0]
     assert we.mean(0)[0] == pytest.approx(.5, abs=.1) and wk.mean(0)[3] == pytest.approx(.3, abs=.1)
     assert np.abs(we.mean(0)[1:]).max() < .1
+
+
+def test_environment_prior_on_district_levels():
+    """u_i ~ N(w' z_i, tau^2): the fast fit must agree with NUTS on w and its uncertainty, and pass w on to new districts."""
+    from bhee.inference import fit_nuts, wide_prior
+    rng = np.random.default_rng(4)
+    U, T = 60, 40
+    z = pd.DataFrame(rng.normal(size=(U, 8)), index=np.arange(U))
+    u = .8 * z[0] - .4 * z[2] + rng.normal(0, .6, U)
+    d = pd.DataFrame({"zone": np.repeat(np.arange(U), T), "t": np.tile(np.arange(T), U)})
+    d = d.assign(country="A", admin1=0, population=1e5, own_log=0., nbr_log=0., ly_log=0., truncated=False, s1=0., c1=0., s2=0.,
+                 c2=0., week=pd.Timestamp("2015-01-05") + pd.to_timedelta(7 * d.t, "D"))
+    d["y"] = rng.poisson(rng.gamma(2, size=len(d)) / 2 * 1e5 * np.exp(-10 + u.to_numpy()[d.zone]))
+    spec = Spec(epidemic=False, year=True, static="env")
+    fit = d[d.zone < 45].reset_index(drop=True)
+    D = build_design(fit, ["A"], np.arange(U), static=z)
+    svi, _ = fit_svi(D, spec, wide_prior(spec), steps=2500, n_draws=1000)
+    nuts, info = fit_nuts(D, spec, wide_prior(spec))
+    a, b = np.asarray(svi["wz"])[:, 0], np.asarray(nuts["wz"])[:, 0]
+    assert info["max_rhat"] < 1.05
+    assert abs(b.mean(0)[0] - .8) < 4 * b.std(0)[0] and abs(b.mean(0)[2] + .4) < 4 * b.std(0)[2]
+    print(np.c_[a.mean(0), b.mean(0), a.std(0), b.std(0)].round(3), np.asarray(svi["tau"]).mean(), np.asarray(nuts["tau"]).mean())
+    assert np.abs(a.mean(0) - b.mean(0)).max() < .5 * b.std(0).min() and np.allclose(a.std(0) / b.std(0), 1, atol=.35)
+    new = (z.to_numpy() @ b.T)[45:].mean(1)                                    # districts without any count
+    assert np.corrcoef(new, u[45:])[0, 1] > .6

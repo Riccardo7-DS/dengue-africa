@@ -7,6 +7,8 @@
 Phase 3 adds, one at a time: we_c' x_it (weather) or wz_c' z_i (static representation) in the endemic exponent, or
 wk_c' x_it in the epidemic one. The slopes are country parameters like the others, so their mean and spread are learned
 from the source countries. wz_c' z_i without a district effect is the environment-conditioned level of the district.
+Phase 4 has both: the district's level is u_i ~ N(wz_c' z_i, tau_c^2), a prior set by the environment that the district's
+own counts then correct. With static_fixed the mapping learned in the source countries is not updated in the target.
 
 O: own mean cases over the 4 weeks to the origin; S: neighbour incidence x population; L: cases one year earlier.
 The local, spatial and last-year coefficients are lambda = K w_own, phi = K w_nbr, psi = K w_ly with K = exp(k): the
@@ -63,6 +65,7 @@ class Spec:
     weather_epi: bool = False
     weather_src: str = "month"            # EE3's monthly terms, or a file of bhee.attention: 9 weeks
     static: str = ""                      # "", raw, trained or random
+    static_fixed: bool = False            # the target keeps the source countries' mean mapping wz
     epidemic: bool = True                 # False: endemic part only (strict zero-shot)
 
     def blocks(self) -> list[str]:
@@ -103,6 +106,13 @@ SPECS = {
     # attention over each district's own weeks, run by a V15 trained that way (bhee.attention --district)
     **{f"{c}_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=f"{c}_{n}")
        for c in ("datt", "dattc") for n in ("trained", "random")},
+    # Phase 4, on top of attc_raw: prior mean of the district level
+    **{f"p4_{n}": Spec(epi_season=True, year=True, weather_end=True, weather_src="attc_raw", **k) for n, k in (
+        ("unit", {}),                                                    # the same for all districts of a country
+        ("env", {"static": "env"}),                                      # from the environment (bhee.environment)
+        ("envfix", {"static": "env", "static_fixed": True}),             # the same, mapping not updated locally
+        ("shuffled", {"static": "shuffled"}),                            # control: environment of another district
+        ("reg", {"static": "env", "unit_intercept": False}))},           # environment as a plain covariate
 }
 
 

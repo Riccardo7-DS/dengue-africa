@@ -59,6 +59,9 @@ def fit_svi(d: Design, spec: Spec, prior: dict | None = None, steps: int = 4000,
     post = guide.sample_posterior(k2, res.params, a, spec, prior, sample_shape=(n_draws,))
     if prior is not None:
         post = shift_level(post, a, spec, prior, jax.random.PRNGKey(seed + 11))
+        for i in range(20 if spec.static and spec.unit_intercept else 0):       # Gibbs sweeps over the two directions
+            post = shift_static(post, a, spec, prior, jax.random.PRNGKey(1000 * seed + 100 + 2 * i))
+            post = shift_level(post, a, spec, prior, jax.random.PRNGKey(1000 * seed + 101 + 2 * i))
     return with_levels(post, a, spec, prior, k2), info
 
 
@@ -170,6 +173,25 @@ def shift_level(post: dict, a: dict, spec: Spec, prior: dict, key) -> dict:
 
     z, uz = jax.vmap(one)(post["y_a_z"], post["u_z"], t, tau, jax.random.normal(key, (len(tau),)))
     return {**post, "y_a_z": z, "u_z": uz}
+
+
+def shift_static(post: dict, a: dict, spec: Spec, prior: dict, key) -> dict:
+    """Exact conditional draw of the environment slopes given the district levels t_i = wz' z_i + tau u_i, which are all
+    that the likelihood sees. As in shift_level, the factorised guide understates this direction."""
+    if not (spec.unit_intercept and spec.static):
+        return post
+    m, s, Z = prior["wz_mean"], prior["wz_sd"], a["z"]
+    tau = jnp.exp(prior["tau_log_mean"] + prior["tau_log_sd"] * post["tau_z"][:, 0])
+
+    def one(wz_z, uz, tau, r):
+        t = Z @ (m + s * wz_z) + tau * uz
+        L = jnp.linalg.cholesky(jnp.diag(1 / s ** 2) + Z.T @ Z / tau ** 2)
+        mean = jax.scipy.linalg.cho_solve((L, True), m / s ** 2 + Z.T @ t / tau ** 2)
+        w = mean + jax.scipy.linalg.solve_triangular(L.T, r, lower=False)
+        return (w - m) / s, (t - Z @ w) / tau
+
+    wz, uz = jax.vmap(one)(post["wz_z"][:, 0], post["u_z"], tau, jax.random.normal(key, (len(tau), Z.shape[1])))
+    return {**post, "wz_z": wz[:, None], "u_z": uz}
 
 
 def centred_values(m: dict, a: dict, spec: Spec) -> dict:

@@ -89,10 +89,12 @@ def main() -> None:
             continue
         for name in a.models:
             spec, t = SPECS[name], time.time()
-            if (spec.static or spec.weather and spec.weather_src != "month") and target == "BRAZIL":
+            if (spec.static not in ("", "env", "shuffled") or spec.weather and spec.weather_src not in ("month", "att_raw", "attc_raw")) and target == "BRAZIL":
                 raise SystemExit("Brazil cannot be a target of the embedding models: the encoders and the PCA saw it")
             if a.source == "two_stage":
                 prior, q = pool_countries([v for (m, c), v in stage1.items() if m == name and c != target], spec, a.seed)
+                if spec.static_fixed:
+                    prior["wz_sd"] = np.full_like(prior["wz_sd"], 1e-3)
                 info = f"pooled, {q['divergences']} divergences, R-hat {q['max_rhat']:.3f}"
             else:
                 post, i = fit_svi(design(P, P.source(a.horizon, target, a.max_units, a.seed, eval_start=t0), spec), spec,
