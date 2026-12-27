@@ -9,6 +9,8 @@ issue date, 6 variables) and reduced the same way: centred by country, scaling a
 components. The level has only 6 channels; it is padded with zeros.
     dec_level, dec_seas, dec_anom   the parts;   dec_clim   level + season: the weather one expects
     dec_anomold                     control: the district's anomalies 261 weeks (5 years) earlier
+    dec_rawold                      control for attc_raw itself: expected weather of the right weeks plus those old
+                                    anomalies in one input, so capacity and variance match and only the true weather is gone
 Usage  PYTHONPATH=src python -m bhee.anomalies   -> outputs/bhee/cache_v2/dec_*.npz
 """
 from __future__ import annotations
@@ -79,6 +81,7 @@ def main() -> None:
     save("clim", windows(p["level"] + p["seas"], at))
     save("anom", windows(p["anom"], at))
     save("anomold", windows(p["anom"], at - SHIFT))
+    save("rawold", windows(p["level"] + p["seas"], at) + windows(p["anom"], at - SHIFT))
 
 
 if __name__ == "__main__":

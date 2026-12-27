@@ -91,7 +91,7 @@ def main() -> None:
             continue
         for name in a.models:
             spec, t = SPECS[name], time.time()
-            if (spec.static not in ("", "env", "shuffled") or spec.weather and not spec.weather_src.startswith(("month", "att_raw", "attc_raw", "dec_"))) and target == "BRAZIL":
+            if (spec.static not in ("", "env", "shuffled") or spec.weather and not spec.weather_src.startswith(("month", "att_raw", "attc_raw", "dec_", "rp"))) and target == "BRAZIL":
                 raise SystemExit("Brazil cannot be a target of the embedding models: the encoders and the PCA saw it")
             if a.source == "two_stage":
                 prior, q = pool_countries([v for (m, c), v in stage1.items() if m == name and c != target], spec, a.seed)

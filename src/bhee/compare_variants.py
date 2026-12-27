@@ -37,6 +37,20 @@ def load(models: set[str], periods: list[str]) -> pd.DataFrame:
     return d
 
 
+def unconverged(models: set[str], periods: list[str], limit: float = 1.05) -> pd.DataFrame:
+    """Cells whose local NUTS fit kept R-hat > limit after its refit."""
+    out = []
+    for p in periods:
+        for d in FOLDERS:
+            for f in sorted((d / p).glob("scores_h*.csv")):
+                if f.stem.split("_", 2)[2] in models:
+                    x = pd.read_csv(f)
+                    if "fit_max_rhat" in x:
+                        out.append(x.loc[x["fit_max_rhat"] > limit, [*CELL, "model"]])
+    d = pd.concat(out, ignore_index=True)
+    return d.assign(budget=d["budget"].astype(str))
+
+
 def cell_sums(d: pd.DataFrame, a: str, b: str) -> pd.DataFrame:
     """Per cell and 8-week block: summed difference a - b and row count, over district-weeks both models have."""
     k = [*CELL, "zone", "week"]
@@ -76,15 +90,21 @@ def main() -> None:
     ap.add_argument("--periods", nargs="+", default=["V", "A"], choices=list(WEIGHT))
     ap.add_argument("--budgets", nargs="+")
     ap.add_argument("--name", default="gains")
+    ap.add_argument("--converged", action="store_true", help="drop a cell from a pair if either model's fit did not converge")
     a = ap.parse_args()
     pairs = [p.split(":") for p in a.pairs]
     d = load({m for p in pairs for m in p}, a.periods)
     d["budget"] = d["budget"].astype(str)
     if a.budgets:
         d = d[d["budget"].isin(a.budgets)]
-    out = []
+    out, bad = [], unconverged({m for p in pairs for m in p}, a.periods)
+    print(f"{len(bad)} fits not converged" + (", dropped" if a.converged else ", kept"))
     for x, y in pairs:
-        g = gains(cell_sums(d, x, y))
+        c = cell_sums(d, x, y)
+        if a.converged:
+            k = pd.MultiIndex.from_frame(bad.loc[bad["model"].isin([x, y]), CELL])
+            c = c[~pd.MultiIndex.from_frame(c[CELL]).isin(k)]
+        g = gains(c)
         out.append(pd.concat([summary(g, by) for by in (None, "period", "horizon", "budget", "country")]).assign(variant=x, rival=y))
     r = pd.concat(out, ignore_index=True)
     r.to_csv(ROOT / f"outputs/bhee/followup/{a.name}.csv", index=False)

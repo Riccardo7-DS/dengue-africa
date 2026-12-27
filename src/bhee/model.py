@@ -115,9 +115,12 @@ SPECS = {
         ("envfix", {"static": "env", "static_fixed": True}),             # the same, mapping not updated locally
         ("shuffled", {"static": "shuffled"}),                            # control: environment of another district
         ("reg", {"static": "env", "unit_intercept": False}))},           # environment as a plain covariate
+    # Follow-up Phase 1: map-fixed V15 with district attention, untrained encoders, random projections of raw ERA5
+    **{n: Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=n)
+       for n in ("fatt_trained", "fattp_trained", *(f"{k}{i}" for k in ("fatt_random", "rp") for i in range(5)))},
     # Follow-up Phase 2: parts of the raw ERA5 of attc_raw (bhee.anomalies)
     **{f"dec_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=f"dec_{n}")
-       for n in ("level", "seas", "anom", "clim")},
+       for n in ("level", "seas", "anom", "clim", "rawold")},
     **{f"dec_clim_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src="dec_clim",
                              weather_src2=f"dec_{n}") for n in ("anom", "anomold")},
     # Follow-up Phase 3: strict zero-shot with weather, no case input at all

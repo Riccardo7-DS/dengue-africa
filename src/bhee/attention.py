@@ -93,8 +93,9 @@ def raw_windows(zones: np.ndarray, weeks: np.ndarray) -> np.ndarray:
     return np.concatenate([a[:, j:j + len(weeks)] for j in range(T)], axis=2)
 
 
-def reduce(x: np.ndarray, country: np.ndarray, weeks: np.ndarray, by_district: bool) -> np.ndarray:
-    """Centre by district or country over 2013-2018, then scale and project with statistics of Brazil in 2013-2018."""
+def reduce(x: np.ndarray, country: np.ndarray, weeks: np.ndarray, by_district: bool, seed: int | None = None) -> np.ndarray:
+    """Centre by district or country over 2013-2018, then scale and project with statistics of Brazil in 2013-2018.
+    seed: 8 random orthogonal directions instead of the leading principal components, whitened in the same way."""
     fit = (weeks >= np.datetime64("2013-01-01")) & (weeks <= np.datetime64("2018-12-31"))
     x = x.copy()
     if by_district:
@@ -107,10 +108,45 @@ def reduce(x: np.ndarray, country: np.ndarray, weeks: np.ndarray, by_district: b
     keep = sd > 1e-6 * sd.max()
     b = b[:, keep] / sd[keep]
     val, V = np.linalg.eigh(b.T.astype(np.float64) @ b / len(b))
-    V, val = V[:, ::-1][:, :K], val[::-1]
-    print(f"   {keep.sum()} channels, {K} components hold {val[:K].sum() / val.sum():.0%} of the variance", flush=True)
+    if seed is None:
+        V, val = V[:, ::-1][:, :K], val[::-1]
+        print(f"   {keep.sum()} channels, {K} components hold {val[:K].sum() / val.sum():.0%} of the variance", flush=True)
+    else:
+        C = V @ np.diag(val) @ V.T
+        Q = np.linalg.qr(np.random.default_rng(seed).normal(size=(len(C), K)))[0]
+        w, U = np.linalg.eigh(Q.T @ C @ Q)
+        V, val = Q @ U[:, ::-1], w[::-1]
+        print(f"   random projection {seed}: {val.sum() / np.trace(C):.0%} of the variance", flush=True)
     z = (x[..., keep] / sd[keep].astype(np.float32)) @ (V / np.sqrt(val[:K])).astype(np.float32)
     return np.clip(z, -4, 4)
+
+
+def followup_run(name: str, lab: pd.Series, seeds: range) -> None:
+    """Follow-up Phase 1, country-centred inputs only. From the map-fixed V15 with district attention: fatt_trained,
+    fatt_random<seed> and fattp_trained (population instead of area weights). rp<seed>: raw ERA5 of attc_raw through a
+    random projection, which separates dimension reduction from what an encoder does."""
+    import torch
+    runs = [("trained", "mean", "fatt_trained"), ("trained", "pop", "fattp_trained"),
+            *((f"random{i}", "mean", f"fatt_random{i}") for i in seeds)]
+    for kind, pooling, out in runs:
+        z = np.load(EMB / f"{name}_{kind}/era5_gated.npz")
+        keep = np.isin(z["zone"], lab.index)
+        zones, weeks = z["zone"][keep], z["week"].astype("datetime64[D]")
+        m = branch(None)
+        m.load_state_dict(torch.load(EMB / f"{name}_{kind}/med_branch.pt", map_location="cpu", weights_only=True), strict=True)
+        x = attended(m.eval(), z[pooling][keep], f=lambda m, b: m._temporal(b))
+        x = reduce(x, lab.reindex(zones).to_numpy(str), weeks, False)
+        np.savez(CACHE / f"{out}.npz", x=x.astype(np.float32), zone=zones, week=weeks)
+        print(out, x.shape, f"finite {np.isfinite(x[:, T:]).mean():.4f}", flush=True)
+
+
+def projections(lab: pd.Series, seeds: range) -> None:
+    z = np.load(CACHE / "attc_raw.npz")
+    zones, weeks = z["zone"], z["week"].astype("datetime64[D]")
+    raw = raw_windows(zones, weeks)
+    for i in seeds:
+        x = reduce(raw, lab.reindex(zones).to_numpy(str), weeks, False, seed=i)
+        np.savez(CACHE / f"rp{i}.npz", x=x.astype(np.float32), zone=zones, week=weeks)
 
 
 def district_run(name: str, lab: pd.Series) -> None:
@@ -152,9 +188,15 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--checkpoint", type=Path)
     ap.add_argument("--district", help="extraction name of a V15 with district-level attention")
+    ap.add_argument("--followup", help="extraction name of the map-fixed V15 (follow-up Phase 1)")
+    ap.add_argument("--projections", action="store_true", help="random projections of the raw ERA5")
     ap.add_argument("--zones", type=Path, default=CACHE / "zones.parquet", help="zone and country of every district")
     a = ap.parse_args()
     lab = pd.read_parquet(a.zones).set_index("zone")["country"]
+    if a.projections:
+        return projections(lab, range(5))
+    if a.followup:
+        return followup_run(a.followup, lab, range(5))
     if a.district:
         return district_run(a.district, lab)
     if a.checkpoint is None:
