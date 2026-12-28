@@ -141,9 +141,9 @@ SPECS = {
         ("few_fixed", {"weather_src": "few", "slopes": "fixed"}),
         ("few_split", {"weather_src": "few_split"}),
         ("noise", {"weather_src": "noise"}))},                           # control: scrambled weather
-    # Is learning from other countries worth it? attc_raw fitted on the target country alone, three prior widths
+    # Is learning from other countries worth it? attc_raw fitted on the target country alone, four prior widths
     **{f"alone{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src="attc_raw", local=v)
-       for n, v in (("_half", 0.5), ("", 1.0), ("_x3", 3.0))},
+       for n, v in (("_q", 0.25), ("_half", 0.5), ("", 1.0), ("_x3", 3.0))},
     "endemic_noise": Spec(epidemic=False, year=True, weather_end=True, weather_src="noise"),
     # Follow-up Phase 2: parts of the raw ERA5 of attc_raw (bhee.anomalies)
     **{f"dec_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=f"dec_{n}")
