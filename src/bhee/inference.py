@@ -75,6 +75,12 @@ def wide_prior(spec: Spec) -> dict:
     return out | {f"ysd_log_{b}": (float(np.log(0.67 * YEAR[b])), 0.8) for b in spec.spreads()}
 
 
+def alone_prior(spec: Spec) -> dict:
+    """wide_prior with the sds of the country parameters times spec.local. The spread between years is estimated from the
+    country's own years under the same generic prior for every width."""
+    return {k: v * spec.local if k.endswith("_sd") and k[:-3] in spec.blocks() else v for k, v in wide_prior(spec).items()}
+
+
 def _vector(post: dict, spec: Spec) -> np.ndarray:
     """Country parameters per draw [S, D]: blocks, log tau, log year spreads."""
     n = len(post["a"])

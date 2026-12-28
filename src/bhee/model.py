@@ -72,6 +72,7 @@ class Spec:
     static_fixed: bool = False            # the target keeps the source countries' mean mapping wz
     slopes: str = ""                      # target weather slopes: "" partially pooled, fixed (source mean), local (no pooling)
     climate: bool = False                 # prior mean of the country intercept from its mean climate (bhee.slopes)
+    local: float = 0.0                    # > 0: no source countries; the weak prior of a country fitted alone, its sds times this
     epidemic: bool = True                 # False: endemic part only (strict zero-shot)
 
     def blocks(self) -> list[str]:
@@ -140,6 +141,9 @@ SPECS = {
         ("few_fixed", {"weather_src": "few", "slopes": "fixed"}),
         ("few_split", {"weather_src": "few_split"}),
         ("noise", {"weather_src": "noise"}))},                           # control: scrambled weather
+    # Is learning from other countries worth it? attc_raw fitted on the target country alone, three prior widths
+    **{f"alone{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src="attc_raw", local=v)
+       for n, v in (("_half", 0.5), ("", 1.0), ("_x3", 3.0))},
     "endemic_noise": Spec(epidemic=False, year=True, weather_end=True, weather_src="noise"),
     # Follow-up Phase 2: parts of the raw ERA5 of attc_raw (bhee.anomalies)
     **{f"dec_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=f"dec_{n}")

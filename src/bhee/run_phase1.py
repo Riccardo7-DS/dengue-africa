@@ -26,7 +26,7 @@ import pandas as pd
 
 from bhee.covariates import attention, past, static, weather
 from bhee.data import ROOT, PanelRows, build_design
-from bhee.inference import (fit_nuts, fit_source_country, fit_svi, pool_countries, sample_prior,
+from bhee.inference import (alone_prior, fit_nuts, fit_source_country, fit_svi, pool_countries, sample_prior,
                             transfer_prior, wide_prior)
 from bhee.model import SPECS, arrays, draws_mu
 from bhee.scoring import score_rows, summarise
@@ -76,7 +76,7 @@ def main() -> None:
     scores, rows, params, stage1 = [], [], [], {}
     if a.source == "two_stage":
         src = P.source(a.horizon, None, a.max_units, a.seed, eval_start=t0)
-        for name in a.models:
+        for name in (m for m in a.models if not SPECS[m].local):
             t = time.time()
             for c, g in src.groupby("country"):
                 stage1[name, c], info = fit_source_country(design(P, g.reset_index(drop=True), SPECS[name]), SPECS[name], a.steps, a.seed)
@@ -95,7 +95,9 @@ def main() -> None:
             spec, t = SPECS[name], time.time()
             if (spec.static not in ("", "env", "shuffled") or spec.weather and not spec.weather_src.startswith(("month", "att_raw", "attc_raw", "dec_", "rp"))) and target == "BRAZIL":
                 raise SystemExit("Brazil cannot be a target of the embedding models: the encoders and the PCA saw it")
-            if a.source == "two_stage":
+            if spec.local:
+                prior, info = alone_prior(spec), "target country alone"
+            elif a.source == "two_stage":
                 src_c = [c for (m, c) in stage1 if m == name and c != target]
                 clim = (climate(src_c), climate([target])[0]) if spec.climate else None
                 prior, q = pool_countries([stage1[name, c] for c in src_c], spec, a.seed, climate=clim)
