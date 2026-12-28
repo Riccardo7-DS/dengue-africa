@@ -71,6 +71,19 @@ def attention(kind: str, d: pd.DataFrame) -> np.ndarray:
     return np.nan_to_num(out)
 
 
+def past(kind: str, d: pd.DataFrame) -> np.ndarray:
+    """[rows, 8]: the district's own past level relative to its country (data.past_levels), known at the issue date, as a
+    covariate with a learned weight and not as a random effect. hist: alone; hist_env / hist_shuffled: plus the first 7
+    environment components (true / of another district) times the share of evidence that is NOT the district's own, so
+    the environment speaks where there is little case history. Factor 2: slopes have prior sd 0.3."""
+    out = np.zeros((len(d), 8))
+    out[:, 0] = 2 * np.clip(d["past_level"].to_numpy(float), -3, 3)
+    if kind != "hist":
+        z = static({"hist_env": "env", "hist_shuffled": "shuffled"}[kind]).reindex(d["zone"]).fillna(0.0).to_numpy()
+        out[:, 1:] = z[:, :7] * (1 - d["past_weight"].to_numpy(float))[:, None]
+    return out
+
+
 def reduce_blocks(blocks: list[np.ndarray], country: np.ndarray, basis: str, k: int = N_STATIC) -> np.ndarray:
     """Blocks [districts, channels] -> k components, centred by country. Scaling and PCA see `basis` only. Every block
     has the same total variance, so 384 channels do not outweigh 5. Districts with a missing block get 0 (the mean)."""

@@ -53,6 +53,31 @@ def correct_neighbours() -> None:
     ForecastPanelV4._neighbour_matrix = neighbour_matrix
 
 
+LEVEL_WEEKS = 26.0          # weight of the country's level in past_levels, in weeks of reports
+
+
+def past_levels(cases: np.ndarray, pop: np.ndarray, country: np.ndarray, positive_only: np.ndarray
+                ) -> tuple[np.ndarray, np.ndarray]:
+    """(level, weight) [districts, weeks]: log ratio of a district's reported cases up to and including each week to those
+    expected at its country's rate in the same weeks, shrunk towards 0 (the country) by LEVEL_WEEKS average weeks; weight
+    0..1 is the share of evidence that is the district's own. cases: NaN = not reported. positive_only [districts, weeks]:
+    a missing report counts as zero in every week in which the country reports at all."""
+    seen = np.isfinite(cases)
+    y = np.nan_to_num(cases)
+    level, weight = np.zeros(cases.shape), np.zeros(cases.shape)
+    for c in np.unique(country):
+        i = country == c
+        s, p = seen[i], pop[i][:, None]
+        rep = np.where(positive_only[i], s.any(0)[None], s)
+        cum_y, cum_p = np.cumsum(y[i].sum(0)), np.cumsum((rep * p).sum(0))
+        rate = np.divide(y[i].sum(0), (rep * p).sum(0), out=np.zeros(cases.shape[1]), where=rep.any(0))
+        E = np.cumsum(rep * p * rate, axis=1)
+        m = LEVEL_WEEKS * p * np.divide(cum_y, cum_p, out=np.zeros(len(cum_y)), where=cum_p > 0) + 0.5
+        level[i] = np.log((np.cumsum(y[i], axis=1) + m) / (E + m))
+        weight[i] = E / (E + m)
+    return level, weight
+
+
 @dataclass
 class Design:
     """Arrays of one set of unit-weeks. `country` and `unit` index `countries` and `units`."""
@@ -126,6 +151,25 @@ class PanelRows:
             self._rows[h] = pd.read_parquet(cache)
         return self._rows[h]
 
+    def with_past(self, d: pd.DataFrame, hidden: np.ndarray | None = None) -> pd.DataFrame:
+        """Adds past_level and past_weight at each row's origin; hidden counts [districts, weeks] are not used."""
+        P, z = self.panel, self.panel.zones
+        if not hasattr(self, "_positive_only"):
+            t = np.repeat(z["country"].isin(P.cfg.truncated_countries).to_numpy()[:, None], len(P.weeks), 1)
+            for c, start in P.cfg.truncated_from.items():
+                t |= (z["country"].to_numpy() == c)[:, None] & (P.weeks >= np.datetime64(start))[None]
+            self._positive_only, self._past = t, None
+        if hidden is None and self._past is not None:
+            level, weight = self._past
+        else:
+            cases = P.cases if hidden is None else np.where(hidden, np.nan, P.cases)
+            level, weight = past_levels(cases, z["population"].to_numpy(float), z["country"].to_numpy(str), self._positive_only)
+            if hidden is None:
+                self._past = level, weight
+        o = np.searchsorted(P.weeks, d["origin"].to_numpy())
+        zi = d["zi"].to_numpy()
+        return d.assign(past_level=level[zi, o], past_weight=weight[zi, o])
+
     @staticmethod
     def fit_end(h: int, eval_start: pd.Timestamp = EVAL_START) -> pd.Timestamp:
         """Last target week whose label is known at the first issue date."""
@@ -141,7 +185,7 @@ class PanelRows:
         for _, g in d.groupby("country", sort=True):
             z = np.sort(g["zone"].unique())
             keep.append(z if len(z) <= max_units else rng.choice(z, max_units, replace=False))
-        return d[d["zone"].isin(np.concatenate(keep))].reset_index(drop=True)
+        return self.with_past(d[d["zone"].isin(np.concatenate(keep))].reset_index(drop=True))
 
     def target(self, h: int, country: str, months: int | None, start: str = "2013-01-01",
                eval_start: pd.Timestamp = EVAL_START, eval_end: pd.Timestamp = EVAL_END
@@ -153,9 +197,10 @@ class PanelRows:
         if months is not None:
             first = end - pd.DateOffset(months=months)
             hidden = np.broadcast_to(self.panel.weeks <= np.datetime64(first), self.panel.cases.shape)
-            d = self.history.apply(d, hidden, 0)
+            d = self.with_past(self.history.apply(d, hidden, 0), hidden)
             sup = d[(d["week"] > first) & (d["week"] <= end)]
         else:
+            d = self.with_past(d)
             sup = d[(d["week"] >= start) & (d["week"] <= end)]
         ev = d[(d["week"] >= eval_start) & (d["week"] <= eval_end)]
         return sup.reset_index(drop=True), ev.reset_index(drop=True)

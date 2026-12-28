@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from bhee.covariates import attention, static, weather
+from bhee.covariates import attention, past, static, weather
 from bhee.data import ROOT, PanelRows, build_design
 from bhee.inference import (fit_nuts, fit_source_country, fit_svi, pool_countries, sample_prior,
                             transfer_prior)
@@ -45,7 +45,8 @@ def design(P: PanelRows, d: pd.DataFrame, spec, countries=None, units=None):
     if spec.weather:
         x = weather(P, d) if spec.weather_src == "month" else attention(spec.weather_src, d)
         if spec.weather_src2:
-            x = np.hstack([x, attention(spec.weather_src2, d)])
+            f = past if spec.weather_src2.startswith("hist") else attention
+            x = np.hstack([x, f(spec.weather_src2, d)])
     return build_design(d, countries, units, x=x, static=static(spec.static) if spec.static else None)
 
 

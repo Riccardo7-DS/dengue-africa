@@ -193,3 +193,40 @@ def test_environment_prior_on_district_levels():
     assert np.abs(a.mean(0) - b.mean(0)).max() < .5 * b.std(0).min() and np.allclose(a.std(0) / b.std(0), 1, atol=.35)
     new = (z.to_numpy() @ b.T)[45:].mean(1)                                    # districts without any count
     assert np.corrcoef(new, u[45:])[0, 1] > .6
+
+
+def yearly_districts(units=40, years=6, tau=0.5, t=0.8, ta=0.4, seed=0):
+    """Endemic-only country whose district effects have a persistent part (tau) and a part redrawn every year (t)."""
+    rng = np.random.default_rng(seed)
+    w = pd.date_range("2013-01-07", periods=52 * years, freq="7D")
+    yr = w.year - w.year.min()
+    lev, u, e = rng.normal(-10, ta, yr.max() + 1), rng.normal(0, tau, units), rng.normal(0, t, (units, yr.max() + 1))
+    x = np.arange(len(w)) * 2 * np.pi / 52.18
+    d = pd.DataFrame({"zone": np.repeat(np.arange(units), len(w)), "week": np.tile(w, units), "country": "X", "admin1": 0,
+                      "population": 1e5, "s1": np.tile(np.sin(x), units), "c1": np.tile(np.cos(x), units), "s2": 0.0,
+                      "c2": 0.0, "own_log": 0.0, "nbr_log": 0.0, "ly_log": 0.0, "truncated": False})
+    mu = 1e5 * np.exp((lev[yr][None] + u[:, None] + e[:, yr]).ravel())
+    d["y"] = rng.poisson(rng.gamma(4, mu / 4)).astype(float)
+    return d, u, e
+
+
+def test_district_effects_split_into_persistent_and_yearly_parts():
+    from bhee.inference import fit_nuts, wide_prior
+    spec = Spec(epidemic=False, year=True, unit_year=True)
+    d, u, _ = yearly_districts()
+    post, _ = fit_svi(build_design(d), spec, wide_prior(spec), steps=2000)
+    assert np.asarray(post["tau"]).mean() == pytest.approx(u.std(), abs=0.2)
+    assert np.asarray(post["ysd_u"]).mean() == pytest.approx(0.8, abs=0.12)
+    m = np.asarray(post["u"]).mean(0)
+    assert np.corrcoef(m, u)[0, 1] > 0.7 and m.std() < 1.3 * u.std()
+    # short record, spreads frozen as for a target: the fast fit agrees with NUTS in level and uncertainty
+    prior = {**{k: v for k, v in wide_prior(spec).items() if not k.startswith("ysd_log")},
+             "ysd_a": 0.4, "ysd_log_alpha": 0.2, "ysd_u": 0.8, "tau_log_mean": np.log(0.5), "tau_log_sd": 0.1}
+    s = d[(d["week"] >= "2016-09-01") & (d["week"] < "2017-04-01") & (d["zone"] < 15)].reset_index(drop=True)
+    a, _ = fit_svi(build_design(s), spec, prior, steps=2500, n_draws=1000)
+    b, i = fit_nuts(build_design(s), spec, prior)
+    assert i["max_rhat"] < 1.05
+    for k in ("a", "u"):
+        x, y = (np.asarray(q[k]).reshape(len(q[k]), -1) for q in (a, b))
+        assert np.abs(x.mean(0) - y.mean(0)).max() < 0.2
+        assert np.allclose(x.std(0).mean(), y.std(0).mean(), rtol=0.2), k

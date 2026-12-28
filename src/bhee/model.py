@@ -49,7 +49,8 @@ BLOCKS = {
     "wz": (8, 0.0, 0.3, 0.2),             # static slopes, endemic (per sd of a component)
 }
 
-YEAR = {"a": 0.5, "k": 0.2, "log_alpha": 0.5}     # year deviations: half-normal scale of their spread
+# year deviations: half-normal scale of their spread; "u": of the district-by-year effects (Spec.unit_year)
+YEAR = {"a": 0.5, "k": 0.2, "log_alpha": 0.5, "u": 0.5}
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,7 @@ class Spec:
 
     country: bool = True
     unit_intercept: bool = True
+    unit_year: bool = False               # district effect = persistent part + a part redrawn every calendar year
     unit_own: bool = False
     epi_season: bool = False
     last_year: bool = False
@@ -81,7 +83,11 @@ class Spec:
         return self.weather_end or self.weather_epi
 
     def year_blocks(self) -> list[str]:
-        return [b for b in YEAR if b in self.blocks()] if self.year else []
+        return [b for b in ("a", "k", "log_alpha") if b in self.blocks()] if self.year else []
+
+    def spreads(self) -> list[str]:
+        """Year spreads that are learned from the source countries."""
+        return self.year_blocks() + ["u"] * self.unit_year
 
 
 SPECS = {
@@ -118,6 +124,11 @@ SPECS = {
     # Follow-up Phase 1: map-fixed V15 with district attention, untrained encoders, random projections of raw ERA5
     **{n: Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=n)
        for n in ("fatt_trained", "fattp_trained", *(f"{k}{i}" for k in ("fatt_random", "rp") for i in range(5)))},
+    # Follow-up Phase 4: district effects of which only a learned share persists from year to year
+    "du_unit": Spec(epi_season=True, year=True, unit_year=True, weather_end=True, weather_src="attc_raw"),
+    # the district's own past level as a covariate (covariates.past), alone or with the environment where it is missing
+    **{n: Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src="attc_raw", weather_src2=n)
+       for n in ("hist", "hist_env", "hist_shuffled")},
     # Follow-up Phase 2: parts of the raw ERA5 of attc_raw (bhee.anomalies)
     **{f"dec_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=f"dec_{n}")
        for n in ("level", "seas", "anom", "clim", "rawold")},
@@ -146,7 +157,7 @@ def mean(p: dict, d: dict, spec: Spec):
     dev = lambda b: p[f"y_{b}"][d["cy"]] if b in spec.year_blocks() else 0.0
     eta = p["a"][c, 0] + dev("a") + (p["beta"][c] * d["season"]).sum(-1)
     if spec.unit_intercept:
-        eta = eta + p["u"][u]
+        eta = eta + p["u"][u] + (p["uy"][d["uy"]] if spec.unit_year else 0.0)
     if spec.weather_end:
         eta = eta + (p["we"][c] * d["x"][:, :8]).sum(-1)
     if spec.weather_src2:
@@ -178,8 +189,44 @@ def arrays(d: Design) -> dict:
     return {"y": f(d.y), "trunc": f(d.trunc), "log_pop": f(d.log_pop), "own": f(d.own), "nbr": f(d.nbr),
             "ly": f(d.ly), "season": f(d.season), "country": jnp.asarray(d.country), "unit": jnp.asarray(d.unit),
             "unit_country": jnp.asarray(d.unit_country), "n_country": len(d.countries), "n_unit": len(d.units),
-            "cy": jnp.asarray(cy), "n_cy": int(cy.max()) + 1 if len(cy) else 0,
+            "cy": jnp.asarray(cy), "n_cy": int(cy.max()) + 1 if len(cy) else 0, **unit_years(d),
             **{k: f(v) for k, v in (("x", d.x), ("z", d.z)) if v is not None}}
+
+
+def unit_years(d: Design) -> dict:
+    """uy: index of each row's district-year; uy_unit, uy_cy: the district and the calendar-year index of each one."""
+    yr = d.week.astype("datetime64[Y]").astype(int) + 1970
+    key, uy = np.unique(d.unit.astype(np.int64) * 10000 + yr, return_inverse=True)
+    if not len(key):
+        return {"uy": jnp.zeros(0, int), "uy_unit": jnp.zeros(0, int), "uy_cy": jnp.zeros(0, int), "n_uy": 0}
+    unit = key // 10000
+    ck = np.asarray(d.unit_country)[unit].astype(np.int64) * 10000 + key % 10000
+    cy = np.unique(d.country.astype(np.int64) * 10000 + yr)
+    return {"uy": jnp.asarray(uy), "uy_unit": jnp.asarray(unit), "uy_cy": jnp.asarray(np.searchsorted(cy, ck)), "n_uy": len(key)}
+
+
+def unit_year_levels(p: dict, d: dict, prior: dict, fitting: bool) -> None:
+    """District effects of a single country: persistent u_i ~ N(0, tau^2) and e_ij = u_i + N(0, t^2) in year j.
+
+    As in year_levels the data only see the e_ij, which are sampled from their marginal prior: per district with n years
+    the covariance is t^2 I + tau^2 11', with symmetric root t I + (sqrt(t^2 + n tau^2) - t) / n 11'. u_i follows from
+    its exact conditional. Forecast years get new deviations (draws_mu)."""
+    U, n, i, tau = d["n_unit"], d["n_uy"], d["uy_unit"], p["tau"][0]
+    t = (jnp.asarray(prior["ysd_u"]) if "ysd_u" in prior else
+         jnp.exp(prior["ysd_log_u"][0] + prior["ysd_log_u"][1] * numpyro.sample("ysd_u_z", dist.Normal(0, 1))))
+    count, total = jnp.zeros(U), jnp.zeros(U)
+    if n:
+        z = numpyro.sample("uy_z", dist.Normal(0, 1).expand([n]).to_event(1))
+        count = jnp.zeros(U).at[i].add(1.0)
+        s = jnp.zeros(U).at[i].add(z)
+        e = t * z + ((jnp.sqrt(t ** 2 + count * tau ** 2) - t) / jnp.maximum(count, 1.0) * s)[i]
+        total = total.at[i].add(e)
+    if fitting:
+        p["u"], p["uy"] = jnp.zeros(U), e
+        return
+    v = 1 / (1 / tau ** 2 + count / t ** 2)
+    p["u"] = v * total / t ** 2 + jnp.sqrt(v) * numpyro.sample("u_new_z", dist.Normal(0, 1).expand([U]).to_event(1))
+    numpyro.deterministic("ysd_u", t)
 
 
 def year_levels(p: dict, b: str, n: int, prior: dict, fitting: bool) -> None:
@@ -238,7 +285,11 @@ def bhee(d: dict, spec: Spec, prior: dict | None = None, centred: bool = True):
             m, s = prior["tau_log_mean"], prior["tau_log_sd"]
         tz = numpyro.sample("tau_z", dist.Normal(0, 1).expand([C]).to_event(1))
         p["tau"] = numpyro.deterministic("tau", jnp.exp(m + s * tz))
-        if prior is None and centred:
+        if spec.unit_year:
+            if prior is None or C != 1:
+                raise NotImplementedError("district-year effects need one country at a time (two_stage)")
+            unit_year_levels(p, d, prior, fitting)
+        elif prior is None and centred:
             uc = d["unit_country"]
             p["u"] = numpyro.sample("u_c", dist.Normal(p["a"][uc, 0], p["tau"][uc]).to_event(1)) - p["a"][uc, 0]
         else:
@@ -269,6 +320,10 @@ def draws_mu(samples: dict, d: dict, spec: Spec, batch: int = 50, seed: int = 0)
         s = jnp.asarray(samples[f"ysd_{b}"]).reshape(-1, 1)
         samples = {**samples, f"y_{b}": s * jax.random.normal(r, (s.shape[0], d["n_cy"]))}
         keys.append(f"y_{b}")
+    if spec.unit_year:
+        s = jnp.asarray(samples["ysd_u"]).reshape(-1, 1)
+        samples = {**samples, "uy": s * jax.random.normal(jax.random.PRNGKey(seed + 5), (s.shape[0], d["n_uy"]))}
+        keys.append("uy")
     fn = jax.jit(jax.vmap(lambda p: (mean(p, d, spec), log_alpha(p, d, spec))))
     s = samples["a"].shape[0]
     out = [fn({k: samples[k][i:i + batch] for k in keys}) for i in range(0, s, batch)]
