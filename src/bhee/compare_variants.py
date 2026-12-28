@@ -91,7 +91,10 @@ def main() -> None:
     ap.add_argument("--budgets", nargs="+")
     ap.add_argument("--name", default="gains")
     ap.add_argument("--converged", action="store_true", help="drop a cell from a pair if either model's fit did not converge")
+    ap.add_argument("--folders", nargs="+", help="read these folders of outputs/bhee instead, e.g. followup_low")
     a = ap.parse_args()
+    if a.folders:
+        FOLDERS[:] = [ROOT / f"outputs/bhee/{d}" for d in a.folders]
     pairs = [p.split(":") for p in a.pairs]
     d = load({m for p in pairs for m in p}, a.periods)
     d["budget"] = d["budget"].astype(str)

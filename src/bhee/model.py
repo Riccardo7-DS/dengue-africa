@@ -138,7 +138,9 @@ SPECS = {
         ("sl_climate", {"weather_src": "attc_raw", "climate": True}),
         ("few", {"weather_src": "few"}),
         ("few_fixed", {"weather_src": "few", "slopes": "fixed"}),
-        ("few_split", {"weather_src": "few_split"}))},
+        ("few_split", {"weather_src": "few_split"}),
+        ("noise", {"weather_src": "noise"}))},                           # control: scrambled weather
+    "endemic_noise": Spec(epidemic=False, year=True, weather_end=True, weather_src="noise"),
     # Follow-up Phase 2: parts of the raw ERA5 of attc_raw (bhee.anomalies)
     **{f"dec_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=f"dec_{n}")
        for n in ("level", "seas", "anom", "clim", "rawold")},

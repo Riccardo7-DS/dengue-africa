@@ -5,10 +5,13 @@ Three variables (mean temperature, log1p precipitation, soil moisture) averaged 
     few_split   the same split in two: change over time within the district (minus its own 2013-2018 mean) and difference
                 between districts of a country (district mean minus country mean), each with its own three slopes
 Scales come from Brazil 2013-2018, like every other input; unused columns up to 8 are zero.
+noise.npz is the control for "any extra input helps": attc_raw of a random other district of the country, shifted
+circularly by a random number of weeks. Distribution and persistence are kept; place, season and year are all wrong.
+
 climate(countries): mean temperature and precipitation of each country, for the prior mean of its intercept. Only weather
 enters, so it is known for a country without surveillance.
 
-Usage  PYTHONPATH=src python -m bhee.slopes   -> outputs/bhee/cache_v2/few.npz, few_split.npz, climate.csv
+Usage  PYTHONPATH=src python -m bhee.slopes   -> outputs/bhee/cache_v2/{few,few_split,noise}.npz, climate.csv
 """
 from __future__ import annotations
 
@@ -37,6 +40,18 @@ def inputs(x: np.ndarray, country: np.ndarray, weeks: np.ndarray) -> tuple[dict[
     return {k: pad(v) for k, v in out.items()}, means
 
 
+def scramble(x: np.ndarray, country: np.ndarray, first: int, seed: int = 0) -> np.ndarray:
+    """x [zones, weeks, 8]: every district gets the series of another district of its country, shifted in time."""
+    r, out = np.random.default_rng(seed), np.full_like(x, np.nan)
+    n = x.shape[1] - first
+    have = np.isfinite(x[:, first:]).all((1, 2))
+    for c in np.unique(country):
+        i = r.permutation(np.flatnonzero(have & (country == c)))
+        for a, b in zip(i, np.roll(i, 1)):
+            out[a, first:] = np.roll(x[b, first:], int(r.integers(n)), axis=0)
+    return out
+
+
 def climate(countries: list[str]) -> np.ndarray:
     """[countries, 2]: mean temperature and precipitation, standardised over all Latin American countries of the panel."""
     d = pd.read_csv(CACHE / "climate.csv", index_col=0)[["t2m_mean", "tp_sum"]]
@@ -54,6 +69,9 @@ def main() -> None:
         v[~np.isfinite(v).all(2)] = np.nan
         np.savez(CACHE / f"{k}.npz", x=v, zone=zones, week=z["week"])
         print(k, v.shape, f"finite {np.isfinite(v[:, T:]).mean():.4f}", flush=True)
+    v = scramble(z["x"], country, T)
+    np.savez(CACHE / "noise.npz", x=v, zone=zones, week=z["week"])
+    print("noise", v.shape, f"finite {np.isfinite(v[:, T:]).mean():.4f}", flush=True)
     means.columns = VARS
     means.to_csv(CACHE / "climate.csv")
     print(means.round(2).to_string())

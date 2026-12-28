@@ -44,3 +44,16 @@ def test_climate_regression_moves_the_intercept_prior_only():
     assert abs(float(p1["a_mean"][0]) - (m0[0] + 0.3)) < 0.15
     assert float(p1["a_sd"][0]) < 0.5 * float(p0["a_sd"][0])
     assert np.allclose(p0["we_mean"], p1["we_mean"], atol=0.03)
+
+
+def test_scrambled_weather_keeps_values_within_the_country_and_moves_every_district():
+    from bhee.slopes import scramble
+    x = np.random.default_rng(0).normal(size=(9, 40, 8))
+    x[:, :4] = np.nan
+    x[8] = np.nan
+    country = np.array(["A"] * 5 + ["B"] * 4)
+    s = scramble(x, country, 4)
+    assert np.isnan(s[:, :4]).all() and np.isnan(s[8]).all()
+    for i in range(8):
+        donors = [j for j in range(8) if np.allclose(np.sort(s[i, 4:, 0]), np.sort(x[j, 4:, 0]))]
+        assert len(donors) == 1 and donors[0] != i and country[donors[0]] == country[i]
