@@ -111,10 +111,11 @@ def fit_source_country(d: Design, spec: Spec, steps: int = 2500, seed: int = 0, 
     return {"mean": x.mean(0), "sd": x.std(0), "precision": L, "linear": P @ x.mean(0) - m0 / s0 ** 2}, info
 
 
-def pool_countries(stage1: list[dict], spec: Spec, seed: int = 0, warmup: int = 500, draws: int = 500
-                   ) -> tuple[dict, dict]:
+def pool_countries(stage1: list[dict], spec: Spec, seed: int = 0, warmup: int = 500, draws: int = 500,
+                   climate: tuple[np.ndarray, np.ndarray] | None = None) -> tuple[dict, dict]:
     """Second stage: theta_c ~ N(g, sd^2) per dimension over the source countries, by NUTS. Returns the transfer prior
-    for a new country and the draws of g and sd."""
+    for a new country and the draws of g and sd.
+    climate = (features of the sources [C, F], of the target [F]): the mean of the intercept a_c is g_a + B' x_c."""
     import numpyro
     import numpyro.distributions as dist
     m0, s0, hs = _prior_vector(spec)
@@ -124,11 +125,15 @@ def pool_countries(stage1: list[dict], spec: Spec, seed: int = 0, warmup: int = 
     def model():
         g = numpyro.sample("g", dist.Normal(m0, s_g).to_event(1))
         sd = numpyro.sample("sd", dist.HalfNormal(hs).to_event(1))
+        gc = jnp.broadcast_to(g, b.shape)
+        if climate is not None:
+            B = numpyro.sample("B", dist.Normal(0, 0.5).expand([climate[0].shape[1]]).to_event(1))
+            gc = gc.at[:, 0].add(jnp.asarray(climate[0]) @ B)            # block "a" comes first
         # country values integrated out: theta_c = g + sd z, Gaussian likelihood exp(b' theta - theta' L theta / 2)
         A = jnp.eye(len(m0)) + sd[:, None] * L * sd
-        v = sd * (b - L @ g)
+        v = sd * (b - jnp.einsum("cde,ce->cd", L, gc))
         w = jnp.linalg.solve(A, v[..., None])[..., 0]
-        ll = b @ g - 0.5 * jnp.einsum("d,cde,e->c", g, L, g) + 0.5 * (v * w).sum(1) - 0.5 * jnp.linalg.slogdet(A)[1]
+        ll = (b * gc).sum(1) - 0.5 * jnp.einsum("cd,cde,ce->c", gc, L, gc) + 0.5 * (v * w).sum(1) - 0.5 * jnp.linalg.slogdet(A)[1]
         numpyro.factor("ll", ll.sum())
 
     k = MCMC(NUTS(model, target_accept_prob=0.95), num_warmup=warmup, num_samples=draws, num_chains=2,
@@ -136,6 +141,8 @@ def pool_countries(stage1: list[dict], spec: Spec, seed: int = 0, warmup: int = 
     k.run(jax.random.PRNGKey(seed))
     p = k.get_samples()
     g, sd = np.asarray(p["g"]), np.asarray(p["sd"])
+    if climate is not None:
+        g = np.concatenate([g[:, :1] + (np.asarray(p["B"]) @ climate[1])[:, None], g[:, 1:]], axis=1)
     mean, total = g.mean(0), np.sqrt(g.var(0) + (sd ** 2).mean(0))
     out, i = {}, 0
     for bl in spec.blocks():

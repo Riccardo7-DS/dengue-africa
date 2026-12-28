@@ -27,9 +27,10 @@ import pandas as pd
 from bhee.covariates import attention, past, static, weather
 from bhee.data import ROOT, PanelRows, build_design
 from bhee.inference import (fit_nuts, fit_source_country, fit_svi, pool_countries, sample_prior,
-                            transfer_prior)
+                            transfer_prior, wide_prior)
 from bhee.model import SPECS, arrays, draws_mu
 from bhee.scoring import score_rows, summarise
+from bhee.slopes import climate
 
 PERIODS = {"V": ("2019-01-01", "2020-02-29"), "A": ("2020-03-01", "2021-12-31"), "B": ("2022-01-01", "2024-12-31")}
 TARGETS = ("ARGENTINA", "BOLIVIA", "BRAZIL", "COLOMBIA", "MEXICO", "NICARAGUA", "PANAMA", "PARAGUAY", "PERU",
@@ -95,7 +96,13 @@ def main() -> None:
             if (spec.static not in ("", "env", "shuffled") or spec.weather and not spec.weather_src.startswith(("month", "att_raw", "attc_raw", "dec_", "rp"))) and target == "BRAZIL":
                 raise SystemExit("Brazil cannot be a target of the embedding models: the encoders and the PCA saw it")
             if a.source == "two_stage":
-                prior, q = pool_countries([v for (m, c), v in stage1.items() if m == name and c != target], spec, a.seed)
+                src_c = [c for (m, c) in stage1 if m == name and c != target]
+                clim = (climate(src_c), climate([target])[0]) if spec.climate else None
+                prior, q = pool_countries([stage1[name, c] for c in src_c], spec, a.seed, climate=clim)
+                if spec.slopes == "fixed":
+                    prior["we_sd"] = np.full_like(prior["we_sd"], 1e-3)
+                elif spec.slopes == "local":
+                    prior |= {k: v for k, v in wide_prior(spec).items() if k in ("we_mean", "we_sd")}
                 if spec.static_fixed:
                     prior["wz_sd"] = np.full_like(prior["wz_sd"], 1e-3)
                 info = f"pooled, {q['divergences']} divergences, R-hat {q['max_rhat']:.3f}"

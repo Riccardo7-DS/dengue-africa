@@ -70,6 +70,8 @@ class Spec:
     weather_src2: str = ""                # a second file with its own 8 slopes, columns 8-15 of x
     static: str = ""                      # "", raw, trained or random
     static_fixed: bool = False            # the target keeps the source countries' mean mapping wz
+    slopes: str = ""                      # target weather slopes: "" partially pooled, fixed (source mean), local (no pooling)
+    climate: bool = False                 # prior mean of the country intercept from its mean climate (bhee.slopes)
     epidemic: bool = True                 # False: endemic part only (strict zero-shot)
 
     def blocks(self) -> list[str]:
@@ -129,6 +131,14 @@ SPECS = {
     # the district's own past level as a covariate (covariates.past), alone or with the environment where it is missing
     **{n: Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src="attc_raw", weather_src2=n)
        for n in ("hist", "hist_env", "hist_shuffled")},
+    # Follow-up Phase 4: how weather slopes are shared between countries, and with which inputs (bhee.slopes)
+    **{n: Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, **k) for n, k in (
+        ("sl_fixed", {"weather_src": "attc_raw", "slopes": "fixed"}),
+        ("sl_local", {"weather_src": "attc_raw", "slopes": "local"}),
+        ("sl_climate", {"weather_src": "attc_raw", "climate": True}),
+        ("few", {"weather_src": "few"}),
+        ("few_fixed", {"weather_src": "few", "slopes": "fixed"}),
+        ("few_split", {"weather_src": "few_split"}))},
     # Follow-up Phase 2: parts of the raw ERA5 of attc_raw (bhee.anomalies)
     **{f"dec_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=f"dec_{n}")
        for n in ("level", "seas", "anom", "clim", "rawold")},
