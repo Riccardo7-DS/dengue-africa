@@ -140,6 +140,18 @@ def followup_run(name: str, lab: pd.Series, seeds: range) -> None:
         print(out, x.shape, f"finite {np.isfinite(x[:, T:]).mean():.4f}", flush=True)
 
 
+def followup_static(name: str, lab: pd.Series, kinds: list[str]) -> None:
+    """V15's district descriptions (static and land-cover branches), 8 components like static_env: static_f<kind>.parquet."""
+    from bhee.covariates import reduce_blocks
+    for kind in kinds:
+        z = [np.load(EMB / f"{name}_{kind}/{n}.npz") for n in ("static_vec", "lc_vec")]
+        keep = np.isin(z[0]["zone"], lab.index)
+        zones = z[0]["zone"][keep]
+        s = reduce_blocks([b["mean"][keep] for b in z], lab.reindex(zones).to_numpy(str), "BRAZIL")
+        pd.DataFrame(s, index=pd.Index(zones, name="zone"), columns=[f"z{i}" for i in range(s.shape[1])]
+                     ).to_parquet(CACHE / f"static_f{kind}.parquet")
+
+
 def projections(lab: pd.Series, seeds: range) -> None:
     z = np.load(CACHE / "attc_raw.npz")
     zones, weeks = z["zone"], z["week"].astype("datetime64[D]")
@@ -196,7 +208,8 @@ def main() -> None:
     if a.projections:
         return projections(lab, range(5))
     if a.followup:
-        return followup_run(a.followup, lab, range(5))
+        followup_run(a.followup, lab, range(5))
+        return followup_static(a.followup, lab, ["trained", *(f"random{i}" for i in range(5))])
     if a.district:
         return district_run(a.district, lab)
     if a.checkpoint is None:

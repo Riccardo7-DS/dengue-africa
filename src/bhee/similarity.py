@@ -129,7 +129,7 @@ def table(o: pd.DataFrame, rival: str, n: int = 1000, seed: int = 0) -> pd.DataF
 def main() -> None:
     from bhee.data import PanelRows
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--extra", nargs="*", default=[], help="more descriptions of the districts, name=file.parquet in cache_v2")
+    ap.add_argument("--extra", nargs="*", default=[], help="more descriptions of the districts, name=file.parquet in cache_v2 (alone and with geo)")
     ap.add_argument("--name", default="similarity")
     a = ap.parse_args()
     d = pd.read_csv(ROOT / "outputs/bhee/phase2/district_effects.csv").rename(columns={"incidence": "level", "incidence_sd": "sd"})
@@ -141,14 +141,14 @@ def main() -> None:
     feats = {"none": [], "geo": [geo], "env": [env], "shuffled": [get("static_shuffled.parquet")], "geo_env": [geo, env]}
     for e in a.extra:
         k, f = e.split("=")
-        feats[k] = [get(f)]
+        feats[k], feats[f"geo_{k}"] = [get(f)], [geo, get(f)]
     ok = np.isfinite(geo).all(1) & np.isfinite(d["level"])
     d, feats = d[ok].reset_index(drop=True), {k: [x[ok] for x in v] for k, v in feats.items()}
     n = d["country"].value_counts()
     print(n.to_string(), flush=True)
     o = evaluate(d, feats, [c for c in n.index if c != "BRAZIL" and n[c] >= 15])
     o.to_parquet(ROOT / f"outputs/bhee/followup/{a.name}.parquet", index=False)
-    r = pd.concat([table(o, "none"), table(o, "shuffled")], ignore_index=True)
+    r = pd.concat([table(o, r) for r in ("none", "shuffled", *(["env", "geo_env"] if a.extra else []))], ignore_index=True)
     r.to_csv(ROOT / f"outputs/bhee/followup/{a.name}.csv", index=False)
     print(r.round(3).to_string())
 
