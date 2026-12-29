@@ -26,7 +26,7 @@ import pandas as pd
 
 from bhee.covariates import attention, past, static, weather
 from bhee.data import ROOT, PanelRows, build_design
-from bhee.inference import (alone_prior, fit_nuts, fit_source_country, fit_svi, pool_countries, sample_prior,
+from bhee.inference import (alone_prior, season_prior, fit_nuts, fit_source_country, fit_svi, pool_countries, sample_prior,
                             transfer_prior, wide_prior)
 from bhee.model import SPECS, arrays, draws_mu
 from bhee.scoring import score_rows, summarise
@@ -114,6 +114,8 @@ def main() -> None:
                     prior["we_sd"] = np.full_like(prior["we_sd"], 1e-3)
                 elif spec.slopes == "local":
                     prior |= {k: v for k, v in wide_prior(spec).items() if k in ("we_mean", "we_sd")}
+                if spec.season:
+                    prior |= season_prior(spec)
                 if spec.static_fixed:
                     prior["wz_sd"] = np.full_like(prior["wz_sd"], 1e-3)
                 info = f"pooled, {q['divergences']} divergences, R-hat {q['max_rhat']:.3f}"

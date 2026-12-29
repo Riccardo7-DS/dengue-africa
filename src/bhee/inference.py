@@ -81,6 +81,14 @@ def alone_prior(spec: Spec) -> dict:
     return {k: v * spec.local if k.endswith("_sd") and k[:-3] in spec.blocks() else v for k, v in wide_prior(spec).items()}
 
 
+def season_prior(spec: Spec, width: float = 0.25) -> dict:
+    """Prior of the target's seasonal harmonics for Spec.season: sds of the generic prior times width (alone_q's), around
+    zero (own) or, if the means are left out, around the mean of the source countries (narrow)."""
+    p = wide_prior(spec)
+    out = {f"{b}_sd": p[f"{b}_sd"] * width for b in ("beta", "g")}
+    return out | ({f"{b}_mean": p[f"{b}_mean"] for b in ("beta", "g")} if spec.season == "own" else {})
+
+
 def _vector(post: dict, spec: Spec) -> np.ndarray:
     """Country parameters per draw [S, D]: blocks, log tau, log year spreads."""
     n = len(post["a"])

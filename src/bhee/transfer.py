@@ -74,7 +74,7 @@ def leave_one_out(t: pd.DataFrame, x: str, y: str = "gain") -> pd.Series:
     return out
 
 
-def rule(t: pd.DataFrame, x: str, y: str = "gain", n: int = 2000, seed: int = 0) -> dict:
+def rule(t: pd.DataFrame, x: str, y: str = "gain", n: int = 300, seed: int = 0) -> dict:
     """Skill of one predictor over countries (equal weight)."""
     def skill(d):
         p = leave_one_out(d, x, y)
@@ -107,10 +107,11 @@ def evidence(P: PanelRows, h: int, c: str, b: str, sup: pd.DataFrame, g0: dict) 
     if not len(sup):
         return 0.0
     spec = SPECS["attc_raw"]
-    d = arrays(design(P, sup, spec, [c], np.sort(sup["zone"].unique())))
+    D = design(P, sup, spec, [c], np.sort(sup["zone"].unique()))
+    d = arrays(D)
     y, tr = sup["y"].to_numpy(float), sup["truncated"].to_numpy(float)
     f = lambda p: logsumexp(nb_logpmf(y, *(np.asarray(v, float) for v in draws_mu(p, d, spec)), tr), axis=0) - np.log(len(p["a"]))
-    return float((f(g0) - f(sample_prior(d, spec, alone_prior(SPECS[BEST[b]]), 200)))[...].mean())
+    return float((f(g0) - f(sample_prior(D, spec, alone_prior(SPECS[BEST[b]]), 200))).mean())
 
 
 def cells() -> pd.DataFrame:
@@ -141,8 +142,10 @@ def cells() -> pd.DataFrame:
 
 
 def main() -> None:
-    t = cells()
-    t.to_csv(OUT / "transfer_cells.csv", index=False)
+    f = OUT / "transfer_cells.csv"
+    if not f.exists():
+        cells().to_csv(f, index=False)
+    t = pd.read_csv(f, dtype={"budget": str})
     out = []
     for sel, d in (("all", t), ("30+ rows", t[t["n_fit"] >= 30])):
         for per, q in (("all", d), ("2019-2021", d[d["period"] != "B"]), ("2022-2024", d[d["period"] == "B"])):

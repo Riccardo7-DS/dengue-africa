@@ -152,6 +152,30 @@ def followup_static(name: str, lab: pd.Series, kinds: list[str]) -> None:
                      ).to_parquet(CACHE / f"static_f{kind}.parquet")
 
 
+def prior_static(name: str, lab: pd.Series, kinds: list[str]) -> None:
+    """District description for learned priors (Phase B): the static and land-cover outputs plus the 2013-2018 mean of the
+    ERA5 branch's own district output, so that V15 describes the climate as the raw environment does. static_g<kind>."""
+    from bhee.covariates import reduce_blocks
+    for kind in kinds:
+        z = [np.load(EMB / f"{name}_{kind}/{n}.npz") for n in ("static_vec", "lc_vec")]
+        e = np.load(EMB / f"{name}_{kind}/era5_vec.npz")
+        w = e["week"].astype("datetime64[D]")
+        fit = (w >= np.datetime64("2013-01-01")) & (w <= np.datetime64("2018-12-31"))
+        x = e["mean"][:, fit]
+        x = x[:, np.isfinite(x).all(2).any(0)]
+        climate = np.full((len(x), x.shape[2]), np.nan)
+        ok = np.isfinite(x).all(2).any(1)
+        climate[ok] = np.nanmean(x[ok], axis=1, dtype=np.float64)
+        if not all(np.array_equal(b["zone"], e["zone"]) for b in z):
+            raise ValueError("extraction files list different districts")
+        keep = np.isin(e["zone"], lab.index)
+        zones = e["zone"][keep]
+        s = reduce_blocks([climate[keep], *(b["mean"][keep] for b in z)], lab.reindex(zones).to_numpy(str), "BRAZIL")
+        pd.DataFrame(s, index=pd.Index(zones, name="zone"), columns=[f"z{i}" for i in range(s.shape[1])]
+                     ).to_parquet(CACHE / f"static_g{kind}.parquet")
+        print(kind, x.shape, f"{(s != 0).any(1).mean():.1%} of the districts described", flush=True)
+
+
 def projections(lab: pd.Series, seeds: range) -> None:
     z = np.load(CACHE / "attc_raw.npz")
     zones, weeks = z["zone"], z["week"].astype("datetime64[D]")
@@ -201,12 +225,15 @@ def main() -> None:
     ap.add_argument("--checkpoint", type=Path)
     ap.add_argument("--district", help="extraction name of a V15 with district-level attention")
     ap.add_argument("--followup", help="extraction name of the map-fixed V15 (follow-up Phase 1)")
+    ap.add_argument("--prior", help="extraction name: district descriptions for learned priors (Phase B)")
     ap.add_argument("--projections", action="store_true", help="random projections of the raw ERA5")
     ap.add_argument("--zones", type=Path, default=CACHE / "zones.parquet", help="zone and country of every district")
     a = ap.parse_args()
     lab = pd.read_parquet(a.zones).set_index("zone")["country"]
     if a.projections:
         return projections(lab, range(5))
+    if a.prior:
+        return prior_static(a.prior, lab, ["trained", *(f"random{i}" for i in range(5))])
     if a.followup:
         followup_run(a.followup, lab, range(5))
         return followup_static(a.followup, lab, ["trained", *(f"random{i}" for i in range(5))])

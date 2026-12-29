@@ -73,6 +73,8 @@ class Spec:
     slopes: str = ""                      # target weather slopes: "" partially pooled, fixed (source mean), local (no pooling)
     climate: bool = False                 # prior mean of the country intercept from its mean climate (bhee.slopes)
     local: float = 0.0                    # > 0: no source countries; the weak prior of a country fitted alone, its sds times this
+    season: str = ""                      # target season prior: "" from the sources, own (generic, narrow, centred on no season),
+                                          # narrow (the sources' mean, the same narrow sds)
     epidemic: bool = True                 # False: endemic part only (strict zero-shot)
 
     def blocks(self) -> list[str]:
@@ -124,6 +126,12 @@ SPECS = {
         ("envfix", {"static": "env", "static_fixed": True}),             # the same, mapping not updated locally
         ("shuffled", {"static": "shuffled"}),                            # control: environment of another district
         ("reg", {"static": "env", "unit_intercept": False}))},           # environment as a plain covariate
+    # Phase A: everything from the other countries but the season (bhee.decompose shows that its transfer hurts)
+    **{f"seas_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src="attc_raw", season=n)
+       for n in ("own", "narrow")},
+    # Learned priors: the same with the district description of V15, trained and untrained (bhee.attention --prior)
+    **{f"p4_{n}": Spec(epi_season=True, year=True, weather_end=True, weather_src="attc_raw", static=n)
+       for n in ("gtrained", *(f"grandom{i}" for i in range(5)))},
     # Follow-up Phase 1: map-fixed V15 with district attention, untrained encoders, random projections of raw ERA5
     **{n: Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=n)
        for n in ("fatt_trained", "fattp_trained", *(f"{k}{i}" for k in ("fatt_random", "rp") for i in range(5)))},
