@@ -16,7 +16,7 @@ The three corrections are averaged.
 
 Usage  PYTHONPATH=src ~/venvs/dengue-torch/bin/python -m bhee.residual_train encoder
        PYTHONPATH=src ~/venvs/dengue-torch/bin/python -m bhee.residual_train corrections --horizon 1
-Output outputs/bhee/cache_v2/{ssl,ssl_random}.npz, outputs/bhee/residual/{windows.npy, corrections_h<h>.parquet, training_h<h>.csv}
+Output outputs/bhee/cache_v2/{ssl,ssl_random}.npz, outputs/bhee/residual/{windows.npy, corrections_h<h>_<arm>.parquet, training_h<h>_<arm>.csv}
 """
 from __future__ import annotations
 
@@ -196,10 +196,11 @@ def corrections(h: int, arms: list[str], targets: list[str], steps: int = 600) -
                     dd.append(m.d.item())
                     log.append({"arm": arm, "period": p, "country": c, "seed": s, "d": dd[-1], "sd_f": f[-1].std(), "mean_f": f[-1].mean(), **i})
                 out.append(rows.loc[q, ["zone", "week", "country"]].assign(arm=arm, period=p, f=np.mean(f, 0), d=np.mean(dd)))
+        name = f"h{h}_{arm}" + ("" if len(targets) == len(TARGETS) else "_try")
+        pd.concat(out, ignore_index=True).to_parquet(OUT / f"corrections_{name}.parquet", index=False)
+        pd.DataFrame(log).to_csv(OUT / f"training_{name}.csv", index=False)
         print(h, arm, pd.DataFrame(log).query("arm == @arm")[["step", "held_out_gain", "sd_f"]].mean().round(4).to_dict(), flush=True)
-    tag = "" if len(arms) > 8 and len(targets) == 9 else "_try"
-    pd.concat(out, ignore_index=True).to_parquet(OUT / f"corrections_h{h}{tag}.parquet", index=False)
-    pd.DataFrame(log).to_csv(OUT / f"training_h{h}{tag}.csv", index=False)
+        out, log = [], []
 
 
 if __name__ == "__main__":

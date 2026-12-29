@@ -65,7 +65,7 @@ def score(h: int) -> None:
     from bhee.run_phase1 import TARGETS, design
     from bhee.scoring import score_rows
     P, spec, out = PanelRows(), SPECS["country_y"], []
-    F = pd.read_parquet(OUT / f"corrections_h{h}.parquet")
+    F = pd.concat([pd.read_parquet(OUT / f"corrections_h{h}_{a}.parquet") for a in ARMS], ignore_index=True)
     for p, (t0, t1) in PERIODS.items():
         for c in (t for t in TARGETS if t != "BRAZIL"):
             f = {a: g.set_index(["zone", "week"]) for a, g in F[(F["period"] == p) & (F["country"] == c)].groupby("arm")}
