@@ -51,6 +51,13 @@ def design(P: PanelRows, d: pd.DataFrame, spec, countries=None, units=None):
     return build_design(d, countries, units, x=x, static=static(spec.static) if spec.static else None)
 
 
+def save_draws(path: Path, pt: dict, spec, n_fit: int) -> None:
+    """Country parameters and year spreads per draw; enough for draws_mu if the model has no district effects."""
+    keep = [*spec.blocks(), *(f"ysd_{b}" for b in spec.year_blocks())]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(path, n_fit=n_fit, **{k: np.asarray(pt[k], np.float32) for k in keep})
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--horizon", type=int, required=True)
@@ -66,6 +73,8 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--nuts_rows", type=int, default=NUTS_ROWS, help="NUTS for the target step up to this many local rows, "
                     "SVI above; the variational fit is too narrow in the tails when local data are few")
+    ap.add_argument("--save_draws", action="store_true", help="also write the parameter draws of every target fit to "
+                    "<out>/<period>/draws_<tag>/<country>_<model>_<budget>.npz (bhee.decompose)")
     ap.add_argument("--tag", required=True)
     ap.add_argument("--out", type=Path, default=ROOT / "outputs/bhee/phase1_v4")
     a = ap.parse_args()
@@ -128,6 +137,8 @@ def main() -> None:
                         print(f"   refit {target} budget {b}: R-hat {old:.2f} -> {fi['max_rhat']:.3f}", flush=True)
                 else:
                     pt = sample_prior(dev, spec, prior, a.draws, a.seed)
+                if a.save_draws:
+                    save_draws(out / f"draws_{a.tag}" / f"{target.replace(' ', '_')}_{name}_{b}.npz", pt, spec, len(sup))
                 r = score_rows(ev, *draws_mu(pt, arrays(dev), spec), seed=a.seed)
                 key = {"horizon": a.horizon, "period": a.period, "country": target, "model": name, "budget": b}
                 scores.append({**key, "n_fit": len(sup), **summarise(r), **{f"fit_{k}": v for k, v in fi.items()}})
