@@ -80,9 +80,9 @@ def attended(m, x: np.ndarray, chunk: int = 200, f=after_cnn) -> np.ndarray:
     return out
 
 
-def raw_windows(zones: np.ndarray, weeks: np.ndarray) -> np.ndarray:
+def raw_windows(zones: np.ndarray, weeks: np.ndarray, table: Path = ROOT / "outputs/adapt/era5_units/era5_unit_week.parquet") -> np.ndarray:
     """[zones, weeks, 54]: raw ERA5 of the Monday-Sunday weeks s-9..s-1, the days closest to those above."""
-    d = pd.read_parquet(ROOT / "outputs/adapt/era5_units/era5_unit_week.parquet", columns=["zone", "week", *RAW],
+    d = pd.read_parquet(table, columns=["zone", "week", *RAW],
                         filters=[("week", ">=", pd.Timestamp("2012-01-01"))])
     d["tp_sum"] = np.log1p(d["tp_sum"])
     aw = pd.date_range(pd.Timestamp(weeks[0]) - pd.Timedelta(weeks=T), weeks[-1], freq="7D")

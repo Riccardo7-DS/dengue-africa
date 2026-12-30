@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -28,7 +29,7 @@ from bhee.covariates import attention, past, static, weather
 from bhee.data import ROOT, PanelRows, build_design
 from bhee.inference import (alone_prior, season_prior, fit_nuts, fit_source_country, fit_svi, pool_countries, sample_prior,
                             transfer_prior, wide_prior)
-from bhee.model import SPECS, arrays, draws_mu
+from bhee.model import SPECS as MODELS, arrays, draws_mu
 from bhee.scoring import score_rows, summarise
 from bhee.slopes import climate
 
@@ -62,7 +63,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--horizon", type=int, required=True)
     ap.add_argument("--period", choices=PERIODS, default="B")
-    ap.add_argument("--models", nargs="+", default=["country_us"], choices=SPECS)
+    ap.add_argument("--models", nargs="+", default=["country_us"], choices=MODELS)
     ap.add_argument("--targets", nargs="+", default=list(TARGETS))
     ap.add_argument("--budgets", nargs="+", default=["0", "1", "3", "6", "12", "21", "full"])
     ap.add_argument("--source", choices=("two_stage", "joint"), default="two_stage")
@@ -77,9 +78,12 @@ def main() -> None:
                     "<out>/<period>/draws_<tag>/<country>_<model>_<budget>.npz (bhee.decompose)")
     ap.add_argument("--missing", choices=("skip", "zero"), default="skip", help="missing weeks in the recent-cases terms: left "
                     "out, or counted as zero as in all runs before 2026-12-30")
+    ap.add_argument("--weather", default="attc_raw", help="file that models with weather_src attc_raw read: attc_raw (00 UTC values), "
+                    "attc_daily (bhee.era5_daily)")
     ap.add_argument("--tag", required=True)
     ap.add_argument("--out", type=Path, default=ROOT / "outputs/bhee/phase1_v4")
     a = ap.parse_args()
+    SPECS = {k: replace(s, weather_src=a.weather) if s.weather_src == "attc_raw" else s for k, s in MODELS.items()}
     out = a.out / a.period
     out.mkdir(parents=True, exist_ok=True)
     t0, t1 = map(pd.Timestamp, PERIODS[a.period])
@@ -106,7 +110,7 @@ def main() -> None:
             continue
         for name in a.models:
             spec, t = SPECS[name], time.time()
-            if (spec.static not in ("", "env", "shuffled") or spec.weather and not spec.weather_src.startswith(("month", "att_raw", "attc_raw", "dec_", "rp"))) and target == "BRAZIL":
+            if (spec.static not in ("", "env", "shuffled") or spec.weather and not spec.weather_src.startswith(("month", "att_raw", "attc_raw", "attc_daily", "dec_", "rp"))) and target == "BRAZIL":
                 raise SystemExit("Brazil cannot be a target of the embedding models: the encoders and the PCA saw it")
             if spec.local:
                 prior, info = alone_prior(spec), "target country alone"
