@@ -11,6 +11,7 @@ Phase 4 has both: the district's level is u_i ~ N(wz_c' z_i, tau_c^2), a prior s
 own counts then correct. With static_fixed the mapping learned in the source countries is not updated in the target.
 
 O: own mean cases over the 4 weeks to the origin; S: neighbour incidence x population; L: cases one year earlier.
+With data.PanelRows(missing="skip") O and S use reported weeks only, and where one is unknown its weight goes to the other.
 The local, spatial and last-year coefficients are lambda = K w_own, phi = K w_nbr, psi = K w_ly with K = exp(k): the
 total K alone decides the stability of the recursion (the neighbour weights sum to 1), and a coefficient near 0 is a
 bounded weight, not a log coefficient drifting to -inf, so the spread between countries stays transferable.
@@ -197,7 +198,10 @@ def mean(p: dict, d: dict, spec: Spec):
             k = k + (p["wk"][c] * d["x"][:, :8]).sum(-1)
         en = jnp.exp(p["wn"][c, 0])
         el = jnp.exp(p["wl"][c, 0]) if spec.last_year else 0.0
-        mu = mu + jnp.exp(jnp.clip(k, -10, 3)) * (d["own"] + en * d["nbr"] + el * d["ly"]) / (1.0 + en + el)
+        # a term that is unknown leaves its weight to the others; both unknown: endemic part only
+        w = d["own_ok"] + en * d["nbr_ok"] + el
+        recent = (d["own_ok"] * d["own"] + en * d["nbr_ok"] * d["nbr"] + el * d["ly"]) / jnp.where(w > 0, w, 1.0)
+        mu = mu + jnp.exp(jnp.clip(k, -10, 3)) * recent
     return mu
 
 
@@ -214,6 +218,7 @@ def arrays(d: Design) -> dict:
             "ly": f(d.ly), "season": f(d.season), "country": jnp.asarray(d.country), "unit": jnp.asarray(d.unit),
             "unit_country": jnp.asarray(d.unit_country), "n_country": len(d.countries), "n_unit": len(d.units),
             "cy": jnp.asarray(cy), "n_cy": int(cy.max()) + 1 if len(cy) else 0, **unit_years(d),
+            **{k: f(np.ones(len(d)) if v is None else v) for k, v in (("own_ok", d.own_ok), ("nbr_ok", d.nbr_ok))},
             **{k: f(v) for k, v in (("x", d.x), ("z", d.z)) if v is not None}}
 
 

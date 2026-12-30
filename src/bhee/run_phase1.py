@@ -75,13 +75,17 @@ def main() -> None:
                     "SVI above; the variational fit is too narrow in the tails when local data are few")
     ap.add_argument("--save_draws", action="store_true", help="also write the parameter draws of every target fit to "
                     "<out>/<period>/draws_<tag>/<country>_<model>_<budget>.npz (bhee.decompose)")
+    ap.add_argument("--missing", choices=("skip", "zero"), default="skip", help="missing weeks in the recent-cases terms: left "
+                    "out, or counted as zero as in all runs before 2026-12-30")
     ap.add_argument("--tag", required=True)
     ap.add_argument("--out", type=Path, default=ROOT / "outputs/bhee/phase1_v4")
     a = ap.parse_args()
     out = a.out / a.period
     out.mkdir(parents=True, exist_ok=True)
     t0, t1 = map(pd.Timestamp, PERIODS[a.period])
-    P = PanelRows()
+    P = PanelRows(missing=a.missing)
+    if a.missing == "skip" and any(SPECS[m].last_year for m in a.models):
+        raise SystemExit("the last-year term still counts missing weeks as zero")
     scores, rows, params, stage1 = [], [], [], {}
     if a.source == "two_stage":
         src = P.source(a.horizon, None, a.max_units, a.seed, eval_start=t0)

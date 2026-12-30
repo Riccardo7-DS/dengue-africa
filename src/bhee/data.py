@@ -78,6 +78,27 @@ def past_levels(cases: np.ndarray, pop: np.ndarray, country: np.ndarray, positiv
     return level, weight
 
 
+def recent_reported(cases: np.ndarray, pop: np.ndarray, W, window_sum, carry: int, carry_max: int = 52) -> dict[str, np.ndarray]:
+    """Recent-cases terms [districts, weeks] in which a missing week is missing, not zero (Riccardo, 2026-12-30).
+
+    own: mean over the REPORTED weeks among the 4 up to each week, else the last report at most `carry` weeks back.
+    nbr: neighbour incidence per 100,000, averaged over the reported neighbour-weeks of the same 4 weeks with the distance
+    weights W. Where both are missing, own is the last report at most `carry_max` weeks back.
+    own_ok, nbr_ok: False where nothing was reported; the model then gives the term's weight to the other one. Rows with
+    neither say nothing about how cases follow recent cases, and PanelRows keeps them out of every fit.
+    cases: NaN = not reported, or hidden because the target's surveillance starts later."""
+    seen = np.isfinite(cases).astype(float)
+    n = window_sum(seen)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        own = window_sum(cases) / n                                    # window_sum counts NaN as 0; n counts the reports
+        last = lambda k: pd.DataFrame(cases.T).ffill(limit=k).to_numpy().T if k else np.full(cases.shape, np.nan)
+        own = np.where(n > 0, own, last(carry))
+        nbr = (W @ window_sum(cases / pop[:, None] * 1e5)) / (W @ n)
+        own = np.where(np.isfinite(own) | np.isfinite(nbr), own, last(carry_max))
+    own_ok, nbr_ok = np.isfinite(own), np.isfinite(nbr)
+    return {"own": np.where(own_ok, own, 0.0), "nbr": np.where(nbr_ok, nbr, 0.0), "own_ok": own_ok, "nbr_ok": nbr_ok}
+
+
 @dataclass
 class Design:
     """Arrays of one set of unit-weeks. `country` and `unit` index `countries` and `units`."""
@@ -97,6 +118,8 @@ class Design:
     week: np.ndarray
     x: np.ndarray | None = None  # [n, 8] weather (bhee.covariates.weather)
     z: np.ndarray | None = None  # [units, 8] static representation (bhee.covariates.static)
+    own_ok: np.ndarray | None = None   # 0 where own is unknown; None = always known (missing weeks counted as zero)
+    nbr_ok: np.ndarray | None = None
 
     def __len__(self) -> int:
         return len(self.y)
@@ -118,7 +141,8 @@ def build_design(d: pd.DataFrame, countries: list[str] | None = None, units: np.
         ly=np.expm1(d["ly_log"].to_numpy(float)), season=d[list(SEASON)].to_numpy(float),
         country=ci.get_indexer(d["country"]), unit=ui.get_indexer(d["zone"]), countries=list(countries), units=units,
         unit_country=np.where(uc.isna(), 0, ci.get_indexer(uc.fillna(countries[0]))), week=d["week"].to_numpy(), x=x,
-        z=None if static is None else static.reindex(units).fillna(0.0).to_numpy())
+        z=None if static is None else static.reindex(units).fillna(0.0).to_numpy(),
+        **{k: d[k].to_numpy(float) for k in ("own_ok", "nbr_ok") if k in d})
     if (out.country < 0).any() or (out.unit < 0).any():
         raise ValueError("rows outside the country or unit index")
     return out
@@ -129,9 +153,15 @@ class PanelRows:
 
     `support(k)` hides every target count reported before the last k months, as phase4_scarcity's "short" family:
     the hidden counts enter neither the fit nor the history terms. During evaluation the reported counts up to each
-    origin are available (scenario "zero-shot parameter transfer" for k = 0)."""
+    origin are available (scenario "zero-shot parameter transfer" for k = 0).
 
-    def __init__(self, own_carry_weeks: int = 8):
+    missing: "zero" counts missing and hidden weeks as zero cases in the recent-cases terms, as all runs before 2026-12-30;
+    "skip" leaves them out (recent_reported). The rows and their counts y are the same in both."""
+
+    def __init__(self, own_carry_weeks: int = 8, missing: str = "zero"):
+        if missing not in ("zero", "skip"):
+            raise ValueError(missing)
+        self.missing, self._recent = missing, None
         from phase4_scarcity import HistoryTerms, ScarcityConfig
         from phase2_ee_baseline import ForecastPanelV4
         correct_neighbours()
@@ -150,6 +180,23 @@ class PanelRows:
                 tmp.replace(cache)
             self._rows[h] = pd.read_parquet(cache)
         return self._rows[h]
+
+    def with_recent(self, d: pd.DataFrame, hidden: np.ndarray | None = None) -> pd.DataFrame:
+        """Replaces the own and neighbour terms if missing weeks are not to count as zero."""
+        if self.missing == "zero":
+            return d
+        P, r = self.panel, self._recent if hidden is None else None
+        if r is None:
+            r = recent_reported(P.cases if hidden is None else np.where(hidden, np.nan, P.cases),
+                                P.zones["population"].to_numpy(float), P.W, P._window_sum, self.cfg.own_carry_weeks)
+            if hidden is None:
+                self._recent = r
+        at = d["zi"].to_numpy(), np.searchsorted(P.weeks, d["origin"].to_numpy())
+        return d.assign(own_log=np.log1p(r["own"][at]), nbr_log=np.log1p(r["nbr"][at]), own_ok=r["own_ok"][at], nbr_ok=r["nbr_ok"][at])
+
+    def fit_rows(self, d: pd.DataFrame) -> pd.DataFrame:
+        """Rows a model may be fitted to: with missing="skip", those with recent cases of the district or its neighbours."""
+        return d if self.missing == "zero" else d[d["own_ok"] | d["nbr_ok"]]
 
     def with_past(self, d: pd.DataFrame, hidden: np.ndarray | None = None) -> pd.DataFrame:
         """Adds past_level and past_weight at each row's origin; hidden counts [districts, weeks] are not used."""
@@ -185,7 +232,8 @@ class PanelRows:
         for _, g in d.groupby("country", sort=True):
             z = np.sort(g["zone"].unique())
             keep.append(z if len(z) <= max_units else rng.choice(z, max_units, replace=False))
-        return self.with_past(d[d["zone"].isin(np.concatenate(keep))].reset_index(drop=True))
+        d = self.fit_rows(self.with_recent(d[d["zone"].isin(np.concatenate(keep))].reset_index(drop=True)))
+        return self.with_past(d.reset_index(drop=True))
 
     def target(self, h: int, country: str, months: int | None, start: str = "2013-01-01",
                eval_start: pd.Timestamp = EVAL_START, eval_end: pd.Timestamp = EVAL_END
@@ -197,10 +245,11 @@ class PanelRows:
         if months is not None:
             first = end - pd.DateOffset(months=months)
             hidden = np.broadcast_to(self.panel.weeks <= np.datetime64(first), self.panel.cases.shape)
-            d = self.with_past(self.history.apply(d, hidden, 0), hidden)
+            d = self.with_past(self.with_recent(self.history.apply(d, hidden, 0), hidden), hidden)
             sup = d[(d["week"] > first) & (d["week"] <= end)]
         else:
-            d = self.with_past(d)
+            d = self.with_past(self.with_recent(d))
             sup = d[(d["week"] >= start) & (d["week"] <= end)]
+        sup = self.fit_rows(sup)
         ev = d[(d["week"] >= eval_start) & (d["week"] <= eval_end)]
         return sup.reset_index(drop=True), ev.reset_index(drop=True)
