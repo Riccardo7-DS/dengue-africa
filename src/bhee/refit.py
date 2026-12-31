@@ -15,6 +15,11 @@ Added on 2026-12-31 after the first scores:
       width had been chosen on the old ones, so question 1 is also given against "best local new": the width with the best
       log score per budget on 2019-2021, new inputs, all four widths (refit_width). It is the fairer rival, and is used.
     - fits with R-hat above 1.05 were repeated with another seed (refit_seed1); the repeat replaces them if its R-hat is lower.
+Added on 2026-12-31 before the local-only models without weather (dry*, four widths) were fitted:
+    - "best local dry": their best width per budget on 2019-2021; "best local any": the best of all eight local-only models.
+      Fair comparison without weather: country_y against best local dry. Does transfer help at all: country_y and attc_raw
+      against best local any. Does weather help a country alone: best local new against best local dry.
+      A gain counts as confirmed if its interval excludes zero on 2019-2021 and on 2022-2024, 1-6 months together.
 2025 is not read. Gains are positive when the first model is better; crps and ae are log ratios.
 
 Usage  PYTHONPATH=src python -m bhee.refit country_y [attc_raw seas_narrow ...]   -> outputs/bhee/refit/gains.csv
@@ -34,6 +39,7 @@ from bhee.season_test import METRICS, cells
 
 NEW, WIDTH, SEED1 = (ROOT / f"outputs/bhee/{n}" for n in ("refit", "refit_width", "refit_seed1"))
 WIDTHS = ("alone_q", "alone_half", "alone", "alone_x3")
+DRY = ("dry_q", "dry_half", "dry", "dry_x3")
 BUDGETS = ("0", "1", "3", "6", "12", "full")
 GROUP_BUDGETS = {"all": BUDGETS, "1-6 months": ("1", "3", "6"), "1-6 months, 30+ rows": ("1", "3", "6"), **{b: (b,) for b in BUDGETS}}
 
@@ -84,14 +90,21 @@ def load(models: list[str]) -> pd.DataFrame:
                 out += [a, b]
     out += [blocks(WIDTH / p / f"rows_h{h}_{m}.parquet", p, h, m)[0] for m in WIDTHS for p in WEIGHT for h in (1, 4, 12)]
     d = pd.concat(out, ignore_index=True)
-    dev = {k: x[0, 0] for k, x in cells(d[d["model"].isin(WIDTHS)], n=1).items() if k[0] in GROUPS["2019-2021"]}
+    dry = [blocks(NEW / p / f"rows_h{h}_{m}.parquet", p, h, m)[0] for m in DRY for p in WEIGHT for h in (1, 4, 12)
+           if (NEW / p / f"done_h{h}_{m}").exists()]
+    if len(dry) == 36:
+        d = pd.concat([d, *dry], ignore_index=True)
+    dev = {k: x[0, 0] for k, x in cells(d[d["model"].isin(WIDTHS + DRY)], n=1).items() if k[0] in GROUPS["2019-2021"]}
     s = pd.Series(dev).rename_axis(["period", "country", "horizon", "budget", "model"]).rename("s").reset_index()
     s["w"] = s["period"].map(WEIGHT)
     s = s.assign(s=s["s"] * s["w"]).groupby(["budget", "model"])[["s", "w"]].sum().pipe(lambda x: x["s"] / x["w"]).unstack()
     print("local-only log score on 2019-2021 by prior width\n", s.round(3).to_string())
-    pick = s.idxmax(axis=1).to_dict()
-    print("widths used:", pick)
-    d = pd.concat([d, d[d["model"] == d["budget"].map(pick)].assign(model="best local new")], ignore_index=True)
+    full = d
+    for name, among in (("best local new", WIDTHS), ("best local dry", DRY), ("best local any", WIDTHS + DRY)):
+        if set(among) <= set(s.columns):
+            pick = s[list(among)].idxmax(axis=1).to_dict()
+            print(name, pick)
+            d = pd.concat([d, full[full["model"] == full["budget"].map(pick)].assign(model=name)], ignore_index=True)
     for tag in ("", " old"):
         w = d["budget"].map(BEST)
         d = pd.concat([d, d[d["model"] == w + tag].assign(model="best local" + tag)], ignore_index=True)
@@ -107,7 +120,8 @@ def main() -> None:
     enough = {(q.period, q.country, q.horizon, str(q.budget)) for q in s.itertuples() if q.n_fit >= 30}
     have = {k[4] for k in v}
     pairs = [(m, f"{m} old") for m in a.models] + [
-        (x, "best local new") for x in ("attc_raw", "seas_narrow", "country_y") if x in have] + [(x + t, y + t) for t in ("", " old") for x, y in (
+        (x, y) for y in ("best local new", "best local dry", "best local any") for x in ("attc_raw", "seas_narrow", "country_y",
+                                                                                       "best local new") if x != y and {x, y} <= have] + [(x + t, y + t) for t in ("", " old") for x, y in (
         ("attc_raw", "best local"), ("seas_narrow", "attc_raw"), ("attc_raw", "country_y")) if {x + t, y + t} <= have]
     for m, r in pairs:
         for g, ps in GROUPS.items():

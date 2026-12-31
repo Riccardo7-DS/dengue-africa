@@ -153,6 +153,9 @@ SPECS = {
     # Is learning from other countries worth it? attc_raw fitted on the target country alone, four prior widths
     **{f"alone{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src="attc_raw", local=v)
        for n, v in (("_q", 0.25), ("_half", 0.5), ("", 1.0), ("_x3", 3.0))},
+    # the same without weather: country_y fitted on the target country alone
+    **{f"dry{n}": Spec(unit_intercept=False, epi_season=True, year=True, local=v)
+       for n, v in (("_q", 0.25), ("_half", 0.5), ("", 1.0), ("_x3", 3.0))},
     "endemic_noise": Spec(epidemic=False, year=True, weather_end=True, weather_src="noise"),
     # Follow-up Phase 2: parts of the raw ERA5 of attc_raw (bhee.anomalies)
     **{f"dec_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=f"dec_{n}")
