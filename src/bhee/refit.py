@@ -10,6 +10,11 @@ old inputs whatever the scores say, because they are corrections and not model v
 Weeks with no recent report of the district or its neighbours enter no fit. So 1 month of data leaves nothing to fit from 4
 weeks ahead on, nor do 3 months at 12 weeks: both models are then their priors. Question 1 is therefore also given for the
 cells with at least 30 local rows in the new fits ("30+ rows"), as in every earlier report.
+Added on 2026-12-31 after the first scores:
+    - the local-only model with the narrowest prior forecasts absurd values in Mexico with short records on the new inputs. Its
+      width had been chosen on the old ones, so question 1 is also given against "best local new": the width with the best
+      log score per budget on 2019-2021, new inputs, all four widths (refit_width). It is the fairer rival, and is used.
+    - fits with R-hat above 1.05 were repeated with another seed (refit_seed1); the repeat replaces them if its R-hat is lower.
 2025 is not read. Gains are positive when the first model is better; crps and ae are log ratios.
 
 Usage  PYTHONPATH=src python -m bhee.refit country_y [attc_raw seas_narrow ...]   -> outputs/bhee/refit/gains.csv
@@ -27,7 +32,8 @@ from bhee.data import ROOT
 from bhee.explain import GROUPS, WEIGHT
 from bhee.season_test import METRICS, cells
 
-NEW = ROOT / "outputs/bhee/refit"
+NEW, WIDTH, SEED1 = (ROOT / f"outputs/bhee/{n}" for n in ("refit", "refit_width", "refit_seed1"))
+WIDTHS = ("alone_q", "alone_half", "alone", "alone_x3")
 BUDGETS = ("0", "1", "3", "6", "12", "full")
 GROUP_BUDGETS = {"all": BUDGETS, "1-6 months": ("1", "3", "6"), "1-6 months, 30+ rows": ("1", "3", "6"), **{b: (b,) for b in BUDGETS}}
 
@@ -38,10 +44,28 @@ def old_file(m: str, p: str, h: int) -> Path:
     return ROOT / f"outputs/bhee/explain/{p}/rows_h{h}_{m}.parquet"
 
 
+def repaired(r: pd.DataFrame, p: str, h: int, model: str) -> pd.DataFrame:
+    """Replaces fits that did not converge by their repeat with another seed, if that one mixed better."""
+    first = pd.read_csv(NEW / p / f"scores_h{h}_{model}.csv")
+    for f in sorted((SEED1 / p).glob(f"scores_h{h}_{model}_*.csv")):
+        for q in pd.read_csv(f).itertuples():
+            b = str(q.budget)
+            if q.model != model:
+                continue
+            old = first[(first["country"] == q.country) & (first["budget"].astype(str) == b)]["fit_max_rhat"].item()
+            new = pd.read_parquet(f.with_name(f.name.replace("scores", "rows")).with_suffix(".parquet"))
+            print(f"repeat {p} h{h} {model} {q.country} {b}: R-hat {old:.2f} -> {q.fit_max_rhat:.3f}")
+            if q.fit_max_rhat < old:
+                r = pd.concat([r[(r["country"] != q.country) | (r["budget"] != b)], new.assign(budget=b)], ignore_index=True)
+    return r
+
+
 def blocks(path: Path, p: str, h: int, model: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     """(sums per cell and 8-week block, the scored rows)"""
     r = pd.read_parquet(path)
     r = r.assign(budget=r["budget"].astype(str))
+    if path.parents[1] == NEW:
+        r = repaired(r, p, h, model)
     r = r[(r["country"] != "BRAZIL") & r["budget"].isin(BUDGETS)]
     r["ae"], r["out95"], r["n"] = (r["median"] - r["y"]).abs(), (np.abs(r["pit"] - 0.5) > 0.475).astype(float), 1.0
     r["block"] = (r["week"] - pd.Timestamp("2019-01-07")).dt.days // 56
@@ -58,7 +82,16 @@ def load(models: list[str]) -> pd.DataFrame:
                 if not np.array_equal(ka.to_numpy(), kb.to_numpy()):
                     raise ValueError(f"{m} {p} h{h}: old and new forecasts do not score the same rows")
                 out += [a, b]
+    out += [blocks(WIDTH / p / f"rows_h{h}_{m}.parquet", p, h, m)[0] for m in WIDTHS for p in WEIGHT for h in (1, 4, 12)]
     d = pd.concat(out, ignore_index=True)
+    dev = {k: x[0, 0] for k, x in cells(d[d["model"].isin(WIDTHS)], n=1).items() if k[0] in GROUPS["2019-2021"]}
+    s = pd.Series(dev).rename_axis(["period", "country", "horizon", "budget", "model"]).rename("s").reset_index()
+    s["w"] = s["period"].map(WEIGHT)
+    s = s.assign(s=s["s"] * s["w"]).groupby(["budget", "model"])[["s", "w"]].sum().pipe(lambda x: x["s"] / x["w"]).unstack()
+    print("local-only log score on 2019-2021 by prior width\n", s.round(3).to_string())
+    pick = s.idxmax(axis=1).to_dict()
+    print("widths used:", pick)
+    d = pd.concat([d, d[d["model"] == d["budget"].map(pick)].assign(model="best local new")], ignore_index=True)
     for tag in ("", " old"):
         w = d["budget"].map(BEST)
         d = pd.concat([d, d[d["model"] == w + tag].assign(model="best local" + tag)], ignore_index=True)
@@ -73,7 +106,8 @@ def main() -> None:
     s = pd.concat([pd.read_csv(NEW / p / f"scores_h{h}_{a.models[0]}.csv") for p in WEIGHT for h in (1, 4, 12)])
     enough = {(q.period, q.country, q.horizon, str(q.budget)) for q in s.itertuples() if q.n_fit >= 30}
     have = {k[4] for k in v}
-    pairs = [(m, f"{m} old") for m in a.models] + [(x + t, y + t) for t in ("", " old") for x, y in (
+    pairs = [(m, f"{m} old") for m in a.models] + [
+        (x, "best local new") for x in ("attc_raw", "seas_narrow", "country_y") if x in have] + [(x + t, y + t) for t in ("", " old") for x, y in (
         ("attc_raw", "best local"), ("seas_narrow", "attc_raw"), ("attc_raw", "country_y")) if {x + t, y + t} <= have]
     for m, r in pairs:
         for g, ps in GROUPS.items():
