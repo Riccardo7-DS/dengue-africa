@@ -52,7 +52,7 @@ def climatology(x: np.ndarray, weeks: np.ndarray, end: str = CLIM_END) -> np.nda
 
 
 def raw_era5(zones: np.ndarray) -> np.ndarray:
-    d = pd.read_parquet(ROOT / "outputs/adapt/era5_units/era5_unit_week.parquet", columns=["zone", "week", *ERA5],
+    d = pd.read_parquet(ROOT / "outputs/bhee/era5_daily/unit_week.parquet", columns=["zone", "week", *ERA5],
                         filters=[("week", ">=", pd.Timestamp("2012-01-01")), ("week", "<=", pd.Timestamp(CLIM_END)),
                                  ("zone", "in", [int(z) for z in zones])])
     d["tp_sum"] = np.log1p(d["tp_sum"])

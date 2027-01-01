@@ -24,7 +24,7 @@ Parameter uncertainty is carried by the posterior; overdispersion by alpha. Inte
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import jax
 import jax.numpy as jnp
@@ -121,37 +121,37 @@ SPECS = {
     **{f"{c}_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=f"{c}_{n}")
        for c in ("datt", "dattc") for n in ("trained", "random")},
     # Phase 4, on top of attc_raw: prior mean of the district level
-    **{f"p4_{n}": Spec(epi_season=True, year=True, weather_end=True, weather_src="attc_raw", **k) for n, k in (
+    **{f"p4_{n}": Spec(epi_season=True, year=True, weather_end=True, weather_src="attc_daily", **k) for n, k in (
         ("unit", {}),                                                    # the same for all districts of a country
         ("env", {"static": "env"}),                                      # from the environment (bhee.environment)
         ("envfix", {"static": "env", "static_fixed": True}),             # the same, mapping not updated locally
         ("shuffled", {"static": "shuffled"}),                            # control: environment of another district
         ("reg", {"static": "env", "unit_intercept": False}))},           # environment as a plain covariate
     # Phase A: everything from the other countries but the season (bhee.decompose shows that its transfer hurts)
-    **{f"seas_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src="attc_raw", season=n)
+    **{f"seas_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src="attc_daily", season=n)
        for n in ("own", "narrow")},
     # Learned priors: the same with the district description of V15, trained and untrained (bhee.attention --prior)
-    **{f"p4_{n}": Spec(epi_season=True, year=True, weather_end=True, weather_src="attc_raw", static=n)
+    **{f"p4_{n}": Spec(epi_season=True, year=True, weather_end=True, weather_src="attc_daily", static=n)
        for n in ("gtrained", *(f"grandom{i}" for i in range(5)))},
     # Follow-up Phase 1: map-fixed V15 with district attention, untrained encoders, random projections of raw ERA5
     **{n: Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src=n)
        for n in ("fatt_trained", "fattp_trained", *(f"{k}{i}" for k in ("fatt_random", "rp") for i in range(5)))},
     # Follow-up Phase 4: district effects of which only a learned share persists from year to year
-    "du_unit": Spec(epi_season=True, year=True, unit_year=True, weather_end=True, weather_src="attc_raw"),
+    "du_unit": Spec(epi_season=True, year=True, unit_year=True, weather_end=True, weather_src="attc_daily"),
     # the district's own past level as a covariate (covariates.past), alone or with the environment where it is missing
-    **{n: Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src="attc_raw", weather_src2=n)
+    **{n: Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src="attc_daily", weather_src2=n)
        for n in ("hist", "hist_env", "hist_shuffled")},
     # Follow-up Phase 4: how weather slopes are shared between countries, and with which inputs (bhee.slopes)
     **{n: Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, **k) for n, k in (
-        ("sl_fixed", {"weather_src": "attc_raw", "slopes": "fixed"}),
-        ("sl_local", {"weather_src": "attc_raw", "slopes": "local"}),
-        ("sl_climate", {"weather_src": "attc_raw", "climate": True}),
+        ("sl_fixed", {"weather_src": "attc_daily", "slopes": "fixed"}),
+        ("sl_local", {"weather_src": "attc_daily", "slopes": "local"}),
+        ("sl_climate", {"weather_src": "attc_daily", "climate": True}),
         ("few", {"weather_src": "few"}),
         ("few_fixed", {"weather_src": "few", "slopes": "fixed"}),
         ("few_split", {"weather_src": "few_split"}),
         ("noise", {"weather_src": "noise"}))},                           # control: scrambled weather
     # Is learning from other countries worth it? attc_raw fitted on the target country alone, four prior widths
-    **{f"alone{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src="attc_raw", local=v)
+    **{f"alone{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src="attc_daily", local=v)
        for n, v in (("_q", 0.25), ("_half", 0.5), ("", 1.0), ("_x3", 3.0))},
     # the same without weather: country_y fitted on the target country alone
     **{f"dry{n}": Spec(unit_intercept=False, epi_season=True, year=True, local=v)
@@ -163,8 +163,11 @@ SPECS = {
     **{f"dec_clim_{n}": Spec(unit_intercept=False, epi_season=True, year=True, weather_end=True, weather_src="dec_clim",
                              weather_src2=f"dec_{n}") for n in ("anom", "anomold")},
     # Follow-up Phase 3: strict zero-shot with weather, no case input at all
-    "endemic_attc_raw": Spec(epidemic=False, year=True, weather_end=True, weather_src="attc_raw"),
+    "endemic_attc_raw": Spec(epidemic=False, year=True, weather_end=True, weather_src="attc_daily"),
 }
+
+# the reference with weather keeps its name; its input is the corrected ERA5 (bhee.era5_daily)
+SPECS["attc_raw"] = replace(SPECS["attc_raw"], weather_src="attc_daily")
 
 
 def nb2_loglik(y, mu, log_alpha, trunc):

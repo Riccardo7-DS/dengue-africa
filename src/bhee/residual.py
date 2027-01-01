@@ -3,17 +3,18 @@
 Base: country_y, the hierarchical endemic-epidemic model without weather. A correction f multiplies its mean in every
 posterior draw, mu_s exp(b + f(x)), and shifts its dispersion, log alpha_s + d.
     base    for every country and year Y = 2015-2021: the model fitted on that country's own labels known h weeks before
-            1 January Y (300 districts at most), and M predictive draws (mu_s, log alpha_s) for the weeks of Y. No forecast
+            1 January Y (300 districts at most), and M predictive draws (mu_s, log alpha_s) for the weeks of Y with
+            recent cases known (the rows a fit may use). No forecast
             is made for a week that entered its fit, so the networks see real forecast errors.
     score   target country T, period p: the corrections trained without T on base forecasts for weeks known at the first
-            issue date of p, applied to the locally updated base model (run_phase1 --save_draws, any budget).
+            issue date of p, applied to the locally updated base model (country_y of bhee.redo, any budget).
 Rules fixed on 2026-12-29 before scoring. 2019-2021, nine countries, horizons 1, 4, 12, all budgets together, log score with
 95% block intervals. An encoder arm (v15, ssl, resid) is useful if it beats none, season, scrambled and raw; the hybrid enters
 Phase E only if it also beats attc_raw, the model with the same weather inside. raw: is the correction itself worth having?
 
 Usage  PYTHONPATH=src python -m bhee.residual base --horizon 1
        PYTHONPATH=src python -m bhee.residual score --horizon 1     then    python -m bhee.residual summary
-Output outputs/bhee/residual/{base_h<h>.parquet, blocks_h<h>.parquet, gains.csv}
+Output outputs/bhee/redo/residual/{base_h<h>.parquet, blocks_h<h>.parquet, gains.csv}
 """
 from __future__ import annotations
 
@@ -22,9 +23,9 @@ import argparse
 import numpy as np
 import pandas as pd
 
-from bhee.data import ROOT
+from bhee import redo
 
-OUT = ROOT / "outputs/bhee/residual"
+OUT = redo.OUT / "residual"
 YEARS, M = range(2015, 2022), 16
 BUDGETS = ("0", "1", "3", "6", "12", "full")
 PERIODS = {"V": ("2019-01-01", "2020-02-29"), "A": ("2020-03-01", "2021-12-31")}
@@ -43,6 +44,7 @@ def base(h: int, steps: int = 2500) -> None:
         src = P.source(h, None, 300, 0, eval_start=t0)
         d = P.rows(h)
         new = d[(d["week"] >= t0) & (d["week"] < f"{y + 1}-01-01") & d["zone"].isin(src["zone"].unique())]
+        new = P.fit_rows(P.with_recent(new.reset_index(drop=True)))
         for c, g in src.groupby("country"):
             ev = new[new["country"] == c].reset_index(drop=True)
             if len(g) < 100 or len(ev) < 20:
@@ -65,18 +67,20 @@ def score(h: int) -> None:
     from bhee.run_phase1 import TARGETS, design
     from bhee.scoring import score_rows
     P, spec, out = PanelRows(), SPECS["country_y"], []
-    F = pd.concat([pd.read_parquet(OUT / f"corrections_h{h}_{a}.parquet") for a in ARMS], ignore_index=True)
+    arms = [a for a in ARMS if (OUT / f"corrections_h{h}_{a}.parquet").exists()]
+    print("arms:", *arms, flush=True)
+    F = pd.concat([pd.read_parquet(OUT / f"corrections_h{h}_{a}.parquet") for a in arms], ignore_index=True)
     for p, (t0, t1) in PERIODS.items():
         for c in (t for t in TARGETS if t != "BRAZIL"):
             f = {a: g.set_index(["zone", "week"]) for a, g in F[(F["period"] == p) & (F["country"] == c)].groupby("arm")}
             for b in BUDGETS:
                 e = P.target(h, c, None if b == "full" else int(b), eval_start=pd.Timestamp(t0), eval_end=pd.Timestamp(t1))[1]
-                z = dict(np.load(OUT / p / f"draws_h{h}_country_y/{c}_country_y_{b}.npz"))
+                z = redo.draws(p, h, "country_y", c, b)
                 z.pop("n_fit")
                 mu, la = (np.asarray(v) for v in draws_mu(thin(z), arrays(design(P, e, spec, [c], np.sort(e["zone"].unique()))), spec))
                 ix = pd.MultiIndex.from_frame(e[["zone", "week"]])
                 block = ((e["week"] - pd.Timestamp("2019-01-07")).dt.days // 56).to_numpy()
-                for a in ("base", *ARMS):
+                for a in ("base", *arms):
                     g = None if a == "base" else f[a].reindex(ix)
                     if g is not None and g["f"].isna().any():
                         raise ValueError(f"{a} {c}: corrections missing")
@@ -93,7 +97,7 @@ def reference() -> pd.DataFrame:
     out = []
     for p in PERIODS:
         for h in (1, 4, 12):
-            r = pd.read_parquet(ROOT / f"outputs/bhee/explain/{p}/rows_h{h}_attc_raw.parquet").assign(budget=lambda d: d["budget"].astype(str))
+            r = redo.rows(p, h, "attc_raw")
             r["ae"], r["out95"], r["n"] = (r["median"] - r["y"]).abs(), (np.abs(r["pit"] - 0.5) > 0.475).astype(float), 1.0
             r["block"] = (r["week"] - pd.Timestamp("2019-01-07")).dt.days // 56
             out.append(r.groupby(["country", "budget", "block"])[["log_score", "crps", "ae", "out95", "n"]].sum().reset_index().assign(period=p, horizon=h, model="attc_raw"))
@@ -108,7 +112,8 @@ def summary() -> None:
     pairs = [("none", "base"), *((a, "none") for a in ARMS[1:]), ("raw", "season"), ("raw", "scrambled"),
              *((a, b) for a in ("v15", "ssl", "resid") for b in ("season", "scrambled", "raw")), ("v15", "v15_random"), ("ssl", "ssl_random"),
              ("resid", "ssl"), *((a, "attc_raw") for a in ("base", "none", "raw", "v15", "ssl", "resid"))]
-    for a, b in pairs:
+    have = {x[4] for x in v}
+    for a, b in (x for x in pairs if set(x) <= have):
         for j, by in ((None, "all"), (3, "budget"), (2, "horizon"), (1, "country"), (0, "period")):
             for u in ["all"] if j is None else sorted({x[j] for x in v}, key=str):
                 k = [x[:4] for x in v if x[4] == a and (j is None or x[j] == u)]

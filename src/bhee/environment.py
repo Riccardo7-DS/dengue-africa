@@ -5,7 +5,7 @@ The Phase 3 values (raw_static, raw_lc, raw_viirs of bhee.extract_embeddings) we
 (30.3 N and beyond) and, for land cover, near Recife. Here every map is matched to the label grid by coordinates.
 
 Blocks, all from data up to 2018:
-    climate    mean and annual cycle of 6 weekly ERA5 variables, 2012-2018 (outputs/adapt/era5_units)
+    climate    mean and annual cycle of 6 weekly ERA5 variables, 2012-2018 (outputs/bhee/era5_daily)
     terrain    elevation, slope, log travel time to a city, log population density
     land       shares of the IGBP land classes 1-16 in 2018, water left out
     lights     log mean VIIRS night-time radiance, 2018

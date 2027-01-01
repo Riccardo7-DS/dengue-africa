@@ -4,7 +4,7 @@ Arms: what x the correction b + f(x) sees at the issue date
     none        nothing: only the level b and the dispersion shift d
     season      two seasonal harmonics of the target week
     scrambled   raw of another district and time (noise.npz)
-    raw         8 components of the 9 weeks of raw ERA5 (attc_raw)
+    raw         8 components of the 9 weeks of raw ERA5 (attc_daily)
     v15, v15_random    8 components of the map-fixed district V15 (Brazil labels to 2018) and of one untrained copy
     ssl, ssl_random    8 components of a small attention encoder trained to fill in masked weeks of ERA5, and untrained
     resid       the same encoder trained from scratch on the residual task itself, through an 8-unit bottleneck
@@ -16,7 +16,7 @@ The three corrections are averaged.
 
 Usage  PYTHONPATH=src ~/venvs/dengue-torch/bin/python -m bhee.residual_train encoder
        PYTHONPATH=src ~/venvs/dengue-torch/bin/python -m bhee.residual_train corrections --horizon 1
-Output outputs/bhee/cache_v2/{ssl,ssl_random}.npz, outputs/bhee/residual/{windows.npy, corrections_h<h>_<arm>.parquet, training_h<h>_<arm>.csv}
+Output outputs/bhee/cache_v2/{ssl,ssl_random}.npz, outputs/bhee/redo/residual/{windows.npy, corrections_h<h>_<arm>.parquet, training_h<h>_<arm>.csv}
 """
 from __future__ import annotations
 
@@ -28,12 +28,12 @@ import torch
 from torch import nn
 
 from bhee.attention import CACHE, RAW, T, raw_windows, reduce
-from bhee.data import ROOT
+from bhee import redo
 
-OUT = ROOT / "outputs/bhee/residual"
+OUT = redo.OUT / "residual"
 M, SEEDS = 16, 3
 PERIODS = {"V": ("2019-01-01", "2020-02-29"), "A": ("2020-03-01", "2021-12-31")}
-FILES = {"scrambled": "noise", "raw": "attc_raw", "v15": "fatt_trained", "v15_random": "fatt_random0", "ssl": "ssl", "ssl_random": "ssl_random"}
+FILES = {"scrambled": "noise", "raw": "attc_daily", "v15": "fatt_trained", "v15_random": "fatt_random0", "ssl": "ssl", "ssl_random": "ssl_random"}
 TARGETS = ("ARGENTINA", "BOLIVIA", "COLOMBIA", "MEXICO", "NICARAGUA", "PANAMA", "PARAGUAY", "PERU", "VENEZUELA")
 
 
@@ -80,7 +80,7 @@ def loss(f, d, y, trunc, m, la):
 
 
 def windows(zones, weeks, country) -> np.ndarray:
-    """[zones, weeks, 9, 6]: attc_raw's input before its PCA: centred by country, scaled on Brazil, 2013-2018."""
+    """[zones, weeks, 9, 6]: attc_daily's input before its PCA: centred by country, scaled on Brazil, 2013-2018."""
     fit = (weeks >= np.datetime64("2013-01-01")) & (weeks <= np.datetime64("2018-12-31"))
     x = raw_windows(zones, weeks)
     for c in np.unique(country):
@@ -90,7 +90,7 @@ def windows(zones, weeks, country) -> np.ndarray:
 
 
 def encoder(steps: int = 6000, batch: int = 1024) -> None:
-    z = np.load(CACHE / "attc_raw.npz")
+    z = np.load(CACHE / "attc_daily.npz")
     zones, weeks = z["zone"], z["week"].astype("datetime64[D]")
     lab = pd.read_parquet(CACHE / "zones.parquet").set_index("zone")["country"].reindex(zones).to_numpy(str)
     x = windows(zones, weeks, lab)
@@ -163,7 +163,7 @@ def corrections(h: int, arms: list[str], targets: list[str], steps: int = 600) -
     rows = pd.read_parquet(CACHE / f"rows_h{h}.parquet", columns=["zone", "week", "origin", "country", "s1", "c1", "s2", "c2"])
     rows = rows[(rows["week"] >= PERIODS["V"][0]) & (rows["week"] <= PERIODS["A"][1]) & rows["country"].isin(targets)].reset_index(drop=True)
     W = np.load(OUT / "windows.npy", mmap_mode="r") if "resid" in arms else None
-    z = np.load(CACHE / "attc_raw.npz")
+    z = np.load(CACHE / "attc_daily.npz")
     zi, wi = pd.Index(z["zone"]), pd.DatetimeIndex(z["week"])
 
     def inputs(arm, r):

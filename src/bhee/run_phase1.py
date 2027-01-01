@@ -78,12 +78,12 @@ def main() -> None:
                     "<out>/<period>/draws_<tag>/<country>_<model>_<budget>.npz (bhee.decompose)")
     ap.add_argument("--missing", choices=("skip", "zero"), default="skip", help="missing weeks in the recent-cases terms: left "
                     "out, or counted as zero as in all runs before 2026-12-30")
-    ap.add_argument("--weather", default="attc_raw", help="file that models with weather_src attc_raw read: attc_raw (00 UTC values), "
-                    "attc_daily (bhee.era5_daily)")
+    ap.add_argument("--weather", default="attc_daily", help="file that models with weather_src attc_daily read; attc_raw: the first, "
+                    "00 UTC values")
     ap.add_argument("--tag", required=True)
     ap.add_argument("--out", type=Path, default=ROOT / "outputs/bhee/phase1_v4")
     a = ap.parse_args()
-    SPECS = {k: replace(s, weather_src=a.weather) if s.weather_src == "attc_raw" else s for k, s in MODELS.items()}
+    SPECS = {k: replace(s, weather_src=a.weather) if s.weather_src == "attc_daily" else s for k, s in MODELS.items()}
     out = a.out / a.period
     out.mkdir(parents=True, exist_ok=True)
     t0, t1 = map(pd.Timestamp, PERIODS[a.period])

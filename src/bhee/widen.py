@@ -1,6 +1,6 @@
 """Phase D2: wider forecasts for environmentally unfamiliar districts.
 
-attc_raw plus a district deviation u_i ~ N(0, s_i^2) of the endemic log level that the data never update: only the
+The global model (country_y, or attc_raw with weather) plus a district deviation u_i ~ N(0, s_i^2) of the endemic log level that the data never update: only the
 uncertainty grows. d_i: distance to the source countries (bhee.transfer.distances), relative to its mean over the evaluated districts.
     ood       s_i = c d_i
     country   s_i = c rms(d of the country)          same widening for every district of a country
@@ -11,8 +11,8 @@ Rule fixed on 2026-12-29 before scoring: with the c that gives ood its best log 
 the distance score is kept only if ood beats none AND uniform AND shuffled, each at that arm's own best c, with 95%
 intervals above zero in log score, without a worse CRPS than none.
 
-Usage  PYTHONPATH=src python -m bhee.widen --period V --horizon 1      then    python -m bhee.widen --summary
-Output outputs/bhee/explain/<period>/widen_h<h>.parquet, outputs/bhee/explain/widen.csv
+Usage  PYTHONPATH=src python -m bhee.widen --model country_y --period V --horizon 1      then    python -m bhee.widen --model country_y --summary
+Output outputs/bhee/redo/explain/<period>/widen_<model>_h<h>.parquet, outputs/bhee/redo/explain/widen_<model>.csv
 """
 from __future__ import annotations
 
@@ -21,12 +21,14 @@ import argparse
 import numpy as np
 import pandas as pd
 
+from bhee import redo
 from bhee.data import PanelRows
 from bhee.decompose import OUT, S, thin
 from bhee.explain import GROUPS, WEIGHT
 
 BUDGETS, SCALES, ARMS = ("0", "1", "3", "6", "12"), (0.25, 0.5, 1.0), ("ood", "country", "uniform", "shuffled")
 METRICS = ("log_score", "crps", "out95", "width80", "brier")
+WITH_DISTRICT = {"country_y": "country_us_y", "attc_raw": "p4_unit"}   # the same model with a district effect
 
 
 def spreads(d: np.ndarray, overall: float, seed: int = 0) -> dict[str, np.ndarray]:
@@ -35,14 +37,14 @@ def spreads(d: np.ndarray, overall: float, seed: int = 0) -> dict[str, np.ndarra
             "shuffled": np.random.default_rng(seed).permutation(d)}
 
 
-def run(period: str, h: int) -> None:
+def run(model: str, period: str, h: int) -> None:
     from bhee.false_alarms import exceedance
     from bhee.model import SPECS, arrays, draws_mu
     from bhee.run_phase1 import PERIODS, TARGETS, design
     from bhee.scoring import score_rows
     from bhee.transfer import distances
     t0, t1 = map(pd.Timestamp, PERIODS[period])
-    P, spec, out = PanelRows(), SPECS["p4_unit"], []
+    P, spec, out = PanelRows(), SPECS[WITH_DISTRICT[model]], []
     past = P.rows(h)
     thr = past[(past["week"] >= "2013-01-01") & (past["week"] < t0)].groupby("zone")["y"].quantile(0.9)
     names = [t for t in TARGETS if t != "BRAZIL"]
@@ -57,7 +59,7 @@ def run(period: str, h: int) -> None:
             e = P.target(h, c, int(b), eval_start=t0, eval_end=t1)[1]
             units = np.sort(e["zone"].unique())
             dev = arrays(design(P, e, spec, [c], units))
-            g = dict(np.load(OUT / period / f"draws_h{h}_attc_raw/{c}_attc_raw_{b}.npz"))
+            g = redo.draws(period, h, model, c, b)
             g.pop("n_fit")
             g = thin(g)
             d = dist.reindex(units)
@@ -77,11 +79,11 @@ def run(period: str, h: int) -> None:
                 out.append(q.groupby(block).sum().rename_axis("block").reset_index().assign(
                     period=period, horizon=h, country=c, budget=b, model=f"{arm}_{k:g}"))
         print(c, flush=True)
-    pd.concat(out, ignore_index=True).to_parquet(OUT / period / f"widen_h{h}.parquet", index=False)
+    pd.concat(out, ignore_index=True).to_parquet(OUT / period / f"widen_{model}_h{h}.parquet", index=False)
 
 
-def summary(n: int = 1000) -> None:
-    d = pd.concat([pd.read_parquet(f) for f in sorted(OUT.glob("*/widen_h*.parquet"))], ignore_index=True)
+def summary(model: str, n: int = 1000) -> None:
+    d = pd.concat([pd.read_parquet(f) for f in sorted(OUT.glob(f"*/widen_{model}_h*.parquet"))], ignore_index=True)
     v = {}
     for (p, c), q in d.groupby(["period", "country"]):
         bl = np.sort(q["block"].unique())
@@ -108,7 +110,7 @@ def summary(n: int = 1000) -> None:
                 rows += [{"model": a, "rival": b, "periods": g, "budgets": lab, "metric": x, "est": m[0, j], "lo": np.quantile(m[1:, j], 0.025),
                           "hi": np.quantile(m[1:, j], 0.975)} for j, x in enumerate(METRICS)]
     t = pd.DataFrame(rows)
-    t.to_csv(OUT / "widen.csv", index=False)
+    t.to_csv(OUT / f"widen_{model}.csv", index=False)
     t["s"] = [f"{x:+.4f} [{a:+.4f},{b:+.4f}]" for x, a, b in zip(t["est"], t["lo"], t["hi"])]
     with pd.option_context("display.width", 250):
         print(t[t["budgets"] == "0-12"].pivot(index=["model", "rival"], columns=["periods", "metric"], values="s").to_string())
@@ -117,8 +119,9 @@ def summary(n: int = 1000) -> None:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--model", choices=list(WITH_DISTRICT), required=True)
     ap.add_argument("--period", choices=list(WEIGHT))
     ap.add_argument("--horizon", type=int)
     ap.add_argument("--summary", action="store_true")
     a = ap.parse_args()
-    summary() if a.summary else run(a.period, a.horizon)
+    summary(a.model) if a.summary else run(a.model, a.period, a.horizon)

@@ -1,6 +1,6 @@
 """Phase A: can it be known beforehand where learning from other countries helps?
 
-Outcome per country, period, horizon and budget (1-12 months): gain of attc_raw over the best local-only width (bhee.confirm)
+Outcome per country, period, horizon and budget (1-12 months): gain of the global model over local-only (both pairs of bhee.redo)
 in log score, and in CRPS as log(CRPS local / CRPS global). Predictors, fixed on 2026-12-29 before they were related to
 the gains; each uses only what is known at the first issue date:
     positive_only   the source reports positive weeks only (0 or 1)
@@ -17,8 +17,8 @@ its periods included. Reported: rank correlation over countries, error of the pr
 other countries, and the gain of the policy "global if predicted > 0, else local" against always global. The p value
 permutes the predictor between countries.
 
-Usage  PYTHONPATH=src python -m bhee.transfer      (after run_phase1 --save_draws into outputs/bhee/explain)
-Output outputs/bhee/explain/{transfer_cells,transfer_rule}.csv
+Usage  PYTHONPATH=src python -m bhee.transfer      (reads the fits of bhee.redo)
+Output outputs/bhee/redo/explain/{transfer_cells,transfer_rule}.csv
 """
 from __future__ import annotations
 
@@ -26,10 +26,11 @@ import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree
 
-from bhee.confirm import BEST, SHORT
-from bhee.data import CACHE, ROOT, PanelRows
+from bhee import redo
+from bhee.confirm import SHORT
+from bhee.data import CACHE, PanelRows
 
-OUT = ROOT / "outputs/bhee/explain"
+OUT = redo.OUT / "explain"
 PREDICTORS = ("positive_only", "season", "yearly", "distance", "rows", "evidence")
 CELL = ["country", "period", "horizon", "budget"]
 
@@ -98,7 +99,7 @@ def rule(t: pd.DataFrame, x: str, y: str = "gain", n: int = 300, seed: int = 0) 
             "oracle": m(t.groupby("country")[y].transform("mean").gt(0) * t[y]), "local_chosen": float((p <= 0).mean())}
 
 
-def evidence(P: PanelRows, h: int, c: str, b: str, sup: pd.DataFrame, g0: dict) -> float:
+def evidence(P: PanelRows, h: int, c: str, pair: str, b: str, sup: pd.DataFrame, g0: dict) -> float:
     from bhee.inference import alone_prior, sample_prior
     from bhee.model import SPECS, arrays, draws_mu
     from bhee.run_phase1 import design
@@ -106,12 +107,12 @@ def evidence(P: PanelRows, h: int, c: str, b: str, sup: pd.DataFrame, g0: dict) 
     from scipy.special import logsumexp
     if not len(sup):
         return 0.0
-    spec = SPECS["attc_raw"]
+    spec = SPECS[redo.PAIRS[pair][0]]
     D = design(P, sup, spec, [c], np.sort(sup["zone"].unique()))
     d = arrays(D)
     y, tr = sup["y"].to_numpy(float), sup["truncated"].to_numpy(float)
     f = lambda p: logsumexp(nb_logpmf(y, *(np.asarray(v, float) for v in draws_mu(p, d, spec)), tr), axis=0) - np.log(len(p["a"]))
-    return float((f(g0) - f(sample_prior(D, spec, alone_prior(SPECS[BEST[b]]), 200))).mean())
+    return float((f(g0) - f(sample_prior(D, spec, alone_prior(SPECS[redo.PAIRS[pair][1][b]]), 200))).mean())
 
 
 def cells() -> pd.DataFrame:
@@ -122,34 +123,35 @@ def cells() -> pd.DataFrame:
     for p, (s, e) in PERIODS.items():
         s, e = pd.Timestamp(s), pd.Timestamp(e)
         for h in (1, 4, 12):
-            R = pd.concat([pd.read_parquet(OUT / p / f"rows_h{h}_{m}.parquet", columns=["country", "budget", "model", "zone", "week", "log_score", "crps"])
-                           for m in ("attc_raw", "alone_q", "alone")]).assign(budget=lambda d: d["budget"].astype(str))
+            R = {m: redo.rows(p, h, m).set_index(["country", "budget", "zone", "week"])[["log_score", "crps"]].sort_index()
+                 for g, l in redo.PAIRS.values() for m in {g, *(l[b] for b in SHORT)}}
             for c in (t for t in TARGETS if t != "BRAZIL"):
                 nat = national(P.rows(h)[P.rows(h)["country"] == c], s)
-                g0 = {k: v for k, v in np.load(OUT / p / f"draws_h{h}_attc_raw/{c}_attc_raw_0.npz").items() if k != "n_fit"}
-                for b in SHORT:
-                    r = R[(R["country"] == c) & (R["budget"] == b)]
-                    m = {k: r[r["model"] == k].set_index(["zone", "week"]) for k in ("attc_raw", BEST[b])}
-                    G, L = m["attc_raw"], m[BEST[b]].reindex(m["attc_raw"].index)
-                    sup = P.target(h, c, int(b), eval_start=s, eval_end=e)[0]
-                    trunc = c in P.cfg.truncated_countries or (c in P.cfg.truncated_from and s >= pd.Timestamp(P.cfg.truncated_from[c]))
-                    out.append({"country": c, "period": p, "horizon": h, "budget": b, "n_fit": len(sup),
-                                "gain": (G["log_score"] - L["log_score"]).mean(), "gain_crps": np.log(L["crps"].mean() / G["crps"].mean()),
-                                "positive_only": float(trunc), **nat, "distance": dist[c], "rows": np.log1p(len(sup)),
-                                "evidence": evidence(P, h, c, b, sup, g0)})
+                trunc = c in P.cfg.truncated_countries or (c in P.cfg.truncated_from and s >= pd.Timestamp(P.cfg.truncated_from[c]))
+                for pair, (gm, lm) in redo.PAIRS.items():
+                    g0 = {k: v for k, v in redo.draws(p, h, gm, c, "0").items() if k != "n_fit"}
+                    for b in SHORT:
+                        G = R[gm].loc[(c, b)]
+                        L = R[lm[b]].loc[(c, b)].reindex(G.index)
+                        sup = P.target(h, c, int(b), eval_start=s, eval_end=e)[0]
+                        out.append({"pair": pair, "country": c, "period": p, "horizon": h, "budget": b, "n_fit": len(sup),
+                                    "gain": (G["log_score"] - L["log_score"]).mean(skipna=False), "gain_crps": np.log(L["crps"].mean() / G["crps"].mean()),
+                                    "positive_only": float(trunc), **nat, "distance": dist[c], "rows": np.log1p(len(sup)),
+                                    "evidence": evidence(P, h, c, pair, b, sup, g0)})
         print(p, flush=True)
     return pd.DataFrame(out)
 
 
 def main() -> None:
     f = OUT / "transfer_cells.csv"
+    f.parent.mkdir(parents=True, exist_ok=True)
     if not f.exists():
         cells().to_csv(f, index=False)
     t = pd.read_csv(f, dtype={"budget": str})
     out = []
-    for sel, d in (("all", t), ("30+ rows", t[t["n_fit"] >= 30])):
+    for pair, sel, d in ((x, s, q) for x, t1 in t.groupby("pair", sort=False) for s, q in (("all", t1), ("30+ rows", t1[t1["n_fit"] >= 30]))):
         for per, q in (("all", d), ("2019-2021", d[d["period"] != "B"]), ("2022-2024", d[d["period"] == "B"])):
-            out += [{"cells": sel, "periods": per, **rule(q.reset_index(drop=True), x, y)} for x in PREDICTORS for y in ("gain", "gain_crps")]
+            out += [{"pair": pair, "cells": sel, "periods": per, **rule(q.reset_index(drop=True), x, y)} for x in PREDICTORS for y in ("gain", "gain_crps")]
     r = pd.DataFrame(out)
     r.to_csv(OUT / "transfer_rule.csv", index=False)
     print(r.round(3).to_string())

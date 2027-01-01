@@ -2,22 +2,22 @@
 
 Rules fixed on 2026-12-29 after the block swaps and before these fits were scored. Models: attc_raw; seas_own (everything
 learned from the other countries except the season, whose prior is narrow around no season); seas_narrow (narrow around the
-other countries' mean season). Rival local-only: bhee.confirm.BEST. Choice on 2019-2021, budgets 1-6 months together:
+other countries' mean season). Rival local-only: bhee.redo.ALONE. Choice on 2019-2021, budgets 1-6 months together:
 seas_own replaces attc_raw if the 95% interval of its gain excludes zero in log score AND its CRPS is not worse. 2022-2024
 is a check of the sign only: it was already used for the swaps. seas_own = seas_narrow means the width did it, not the mean.
 
-Usage  PYTHONPATH=src python -m bhee.season_test  -> outputs/bhee/explain/season_test.csv
+Usage  PYTHONPATH=src python -m bhee.season_test  -> outputs/bhee/redo/explain/season_test.csv
 """
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 
-from bhee.confirm import BEST
+from bhee import redo
 from bhee.explain import GROUPS, OUT, WEIGHT
 
 BUDGETS = ("0", "1", "3", "6", "12", "full")
-MODELS = ("attc_raw", "seas_own", "seas_narrow", "alone_q", "alone")
+MODELS = ("attc_raw", "seas_own", "seas_narrow", "alone_half", "alone")
 PAIRS = (("seas_own", "attc_raw"), ("seas_narrow", "attc_raw"), ("seas_own", "seas_narrow"), ("seas_own", "best"), ("attc_raw", "best"))
 METRICS = ("log_score", "crps", "ae", "out95")
 
@@ -28,13 +28,13 @@ def load() -> pd.DataFrame:
     for p in WEIGHT:
         for h in (1, 4, 12):
             for m in MODELS:
-                r = pd.read_parquet(OUT / p / f"rows_h{h}_{m}.parquet").assign(budget=lambda d: d["budget"].astype(str))
+                r = redo.rows(p, h, m)
                 r["ae"], r["out95"], r["n"] = (r["median"] - r["y"]).abs(), (np.abs(r["pit"] - 0.5) > 0.475).astype(float), 1.0
                 r["block"] = (r["week"] - pd.Timestamp("2019-01-07")).dt.days // 56
                 out.append(r.groupby(["country", "budget", "block"])[[*METRICS, "n"]].sum().reset_index().assign(period=p, horizon=h, model=m))
     d = pd.concat(out, ignore_index=True)
-    best = d[d["model"] == d["budget"].map(BEST)].assign(model="best")
-    return pd.concat([d[~d["model"].isin(["alone_q", "alone"])], best], ignore_index=True)
+    best = d[d["model"] == d["budget"].map(redo.ALONE)].assign(model="best")
+    return pd.concat([d[~d["model"].isin(["alone_half", "alone"])], best], ignore_index=True)
 
 
 def cells(d: pd.DataFrame, n: int = 1000) -> dict:

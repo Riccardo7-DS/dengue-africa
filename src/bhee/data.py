@@ -158,7 +158,7 @@ class PanelRows:
     missing: "zero" counts missing and hidden weeks as zero cases in the recent-cases terms, as all runs before 2026-12-30;
     "skip" leaves them out (recent_reported). The rows and their counts y are the same in both."""
 
-    def __init__(self, own_carry_weeks: int = 8, missing: str = "zero"):
+    def __init__(self, own_carry_weeks: int = 8, missing: str = "skip"):
         if missing not in ("zero", "skip"):
             raise ValueError(missing)
         self.missing, self._recent = missing, None

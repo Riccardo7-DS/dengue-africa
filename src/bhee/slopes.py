@@ -5,7 +5,7 @@ Three variables (mean temperature, log1p precipitation, soil moisture) averaged 
     few_split   the same split in two: change over time within the district (minus its own 2013-2018 mean) and difference
                 between districts of a country (district mean minus country mean), each with its own three slopes
 Scales come from Brazil 2013-2018, like every other input; unused columns up to 8 are zero.
-noise.npz is the control for "any extra input helps": attc_raw of a random other district of the country, shifted
+noise.npz is the control for "any extra input helps": attc_daily of a random other district of the country, shifted
 circularly by a random number of weeks. Distribution and persistence are kept; place, season and year are all wrong.
 
 climate(countries): mean temperature and precipitation of each country, for the prior mean of its intercept. Only weather
@@ -59,7 +59,7 @@ def climate(countries: list[str]) -> np.ndarray:
 
 
 def main() -> None:
-    z = np.load(CACHE / "attc_raw.npz")
+    z = np.load(CACHE / "attc_daily.npz")
     zones, weeks = z["zone"], z["week"].astype("datetime64[D]")
     country = pd.read_parquet(CACHE / "zones.parquet").set_index("zone")["country"].reindex(zones).to_numpy(str)
     w = raw_windows(zones, weeks)
